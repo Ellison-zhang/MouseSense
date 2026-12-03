@@ -1,0 +1,4 @@
+module CIOKitHID {
+    header "IOKitHIDBridge.h"
+    export *
+}
