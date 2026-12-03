@@ -5,6 +5,27 @@
 
 ---
 
+## 界面预览 / Screenshots
+
+| 跟手线性模式（关闭指针加速度） | 自定义加速曲线模式 |
+| :---: | :---: |
+| <img src="docs/screenshot-linear.png" width="340" alt="MouseSense 线性模式"> | <img src="docs/screenshot-curved.png" width="340" alt="MouseSense 加速曲线模式"> |
+
+---
+
+## 直接下载 / Download
+
+前往 [Releases 页面](https://github.com/Ellison-zhang/MouseSense/releases/latest) 下载编译好的安装包 `MouseSense-v1.0.0-arm64.zip`（适用于 Apple Silicon `arm64` / macOS 14+）：
+
+1. 解压得到 `MouseSense.app`，拖入 `/Applications`（应用程序）文件夹。
+2. 因应用为本地自签名（Ad-hoc），若系统提示“无法验证开发者”，在终端执行以下命令清除隔离属性后即可正常打开：
+   ```bash
+   xattr -cr /Applications/MouseSense.app
+   open /Applications/MouseSense.app
+   ```
+
+---
+
 ## 核心特性 / Features
 
 - **指针灵敏度调节（`0.10×` – `5.00×`）**：突破 macOS 系统滑块限制，支持低至 `0.10×` 的精细微调与高达 `5.00×` 的大屏快速移动。
@@ -65,6 +86,7 @@ MouseSense/
 │   └── MouseSense/             # AppKit NSStatusItem + SwiftUI 菜单栏控制面板
 ├── Tests/
 │   └── MouseSenseCoreTests/    # 单元测试与 --verify-live-hid 实机验证工具
+├── docs/                       # 界面预览截图
 ├── scripts/
 │   ├── build_app.sh            # 编译、测试、生成图标并打包签名 .app
 │   ├── install_app.sh          # 安装到 Applications 并配置 LaunchAgent
