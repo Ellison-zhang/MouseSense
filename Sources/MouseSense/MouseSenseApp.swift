@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import MouseSenseCore
 import SwiftUI
 
 @main
@@ -27,7 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.target = self
-            button.action = #selector(togglePopover(_:))
+            button.action = #selector(handleStatusButtonClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             updateStatusIcon(enabled: viewModel.settings.isEnabled)
         }
 
@@ -50,7 +52,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewModel.handleQuit()
     }
 
-    @objc private func togglePopover(_ sender: AnyObject?) {
+    @objc private func handleStatusButtonClick(_ sender: AnyObject?) {
+        guard let event = NSApp.currentEvent else {
+            togglePopover()
+            return
+        }
+        let isRightClick = event.type == .rightMouseUp
+            || (event.type == .leftMouseUp && event.modifierFlags.contains(.control))
+        if isRightClick {
+            closePopover()
+            showContextMenu()
+        } else {
+            togglePopover()
+        }
+    }
+
+    private func togglePopover() {
         guard let button = statusItem.button else { return }
         if popover.isShown {
             closePopover()
@@ -65,6 +82,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func closePopover() {
         popover.performClose(nil)
         stopOutsideClickMonitor()
+    }
+
+    private func showContextMenu() {
+        let t = viewModel.l10n
+        let menu = NSMenu()
+
+        let toggleTitle = viewModel.settings.isEnabled ? t.menuPause : t.menuEnable
+        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggleEnabled), keyEquivalent: "")
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        menu.addItem(.separator())
+
+        let header = NSMenuItem(title: t.menuPresetsHeader, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        for preset in MousePreset.allCases {
+            let title = String(format: "%@ (%.2f×)", t.presetTitle(preset), preset.sensitivity)
+            let item = NSMenuItem(title: title, action: #selector(menuSelectPreset(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = preset.matches(viewModel.settings) ? .on : .off
+            menu.addItem(item)
+        }
+
+        let cycleItem = NSMenuItem(title: t.menuCyclePreset, action: #selector(menuCyclePreset), keyEquivalent: "")
+        cycleItem.target = self
+        menu.addItem(cycleItem)
+
+        menu.addItem(.separator())
+
+        let openItem = NSMenuItem(title: t.menuOpenPanel, action: #selector(menuOpenPanel), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let resetItem = NSMenuItem(title: t.resetDefaults, action: #selector(menuResetDefaults), keyEquivalent: "")
+        resetItem.target = self
+        menu.addItem(resetItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: t.quit, action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func menuToggleEnabled() {
+        viewModel.settings.isEnabled.toggle()
+    }
+
+    @objc private func menuSelectPreset(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = MousePreset(rawValue: raw) else {
+            return
+        }
+        viewModel.applyPreset(preset, showHUD: true)
+    }
+
+    @objc private func menuCyclePreset() {
+        viewModel.cycleNextPreset(showHUD: true)
+    }
+
+    @objc private func menuOpenPanel() {
+        togglePopover()
+    }
+
+    @objc private func menuResetDefaults() {
+        viewModel.resetToDefaults()
+    }
+
+    @objc private func menuQuit() {
+        viewModel.quitApp()
     }
 
     private func startOutsideClickMonitor() {
@@ -94,6 +188,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         image?.isTemplate = true
         button.image = image
         button.alphaValue = enabled ? 1.0 : 0.55
-        button.toolTip = enabled ? "MouseSense：已启用" : "MouseSense：已暂停"
+        button.toolTip = enabled ? "MouseSense" : "MouseSense (Paused)"
     }
 }

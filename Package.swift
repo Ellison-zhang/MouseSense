@@ -24,7 +24,9 @@ let package = Package(
             dependencies: ["CIOKitHID"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("Carbon"),
+                .linkedFramework("ApplicationServices")
             ]
         ),
         .executableTarget(

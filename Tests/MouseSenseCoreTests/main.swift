@@ -81,7 +81,7 @@ final class MockHIDBackend: HIDBackend {
 
     func setServicePointerResolution(serviceID: String, value: Int64) -> Bool {
         if failSetResolutionIDs.contains(serviceID) { return false }
-        if lockedResolutionIDs.contains(serviceID) { return true } // simulates macOS Magic Mouse 2 silent ignore
+        if lockedResolutionIDs.contains(serviceID) { return true }
         resolutionsByID[serviceID] = value
         return true
     }
@@ -226,7 +226,6 @@ func testMagicMouseLockedResolutionFallback() {
     backend.lockedResolutionIDs.insert("reg:2")
     let controller = MouseHIDController(backend: backend)
 
-    // 1. Linear mode ("跟手线性") at 2.0x
     let linearReport = controller.apply(
         settings: MouseSettings(isEnabled: true, sensitivity: 2.0, disableAcceleration: true, acceleration: 1.5)
     )
@@ -237,7 +236,6 @@ func testMagicMouseLockedResolutionFallback() {
     expect(backend.serviceLinearByID["reg:20"] == true, "Magic Mouse vendor service should receive linear=true")
     expect(backend.serviceAccelByID["reg:99"] == nil, "Trackpad vendor service must remain untouched")
 
-    // 2. Curved mode at 2.0x with acceleration 3.0 -> fallback multiplies to 6.0 with zero warnings
     let curvedReport = controller.apply(
         settings: MouseSettings(isEnabled: true, sensitivity: 2.0, disableAcceleration: false, acceleration: 3.0)
     )
@@ -246,12 +244,114 @@ func testMagicMouseLockedResolutionFallback() {
     expect(backend.globalAccelFixed == SensitivityMath.toFixed16_16(6.0), "Fallback curved mode should write 6.0 * 65536")
     expect(backend.serviceAccelByID["reg:20"] == SensitivityMath.toFixed16_16(6.0), "Magic Mouse vendor service should receive fallback 6.0 * 65536")
 
-    // 3. Restore defaults
     controller.restoreSystemDefaults()
     expect(backend.globalAccelFixed == 196608, "Global acceleration should restore to 196608")
     expect(backend.serviceAccelByID["reg:20"] == 196608, "Magic Mouse vendor service should restore to 196608")
     expect(backend.serviceLinearByID["reg:20"] == false, "Magic Mouse vendor service linear should restore to false")
     print("✅ testMagicMouseLockedResolutionFallback")
+}
+
+func testCompositeKeyboardFiltering() {
+    let gamingKB = HIDServiceSnapshot(
+        id: "reg:10",
+        product: "Gaming KB ",
+        transport: "USB",
+        primaryUsagePage: 1,
+        primaryUsage: 2,
+        deviceUsagePairs: [["DeviceUsagePage": 1, "DeviceUsage": 2]],
+        pointerResolutionFixed: 26_214_400
+    )
+    let magicMouse = HIDServiceSnapshot(
+        id: "reg:11",
+        product: "Magic Mouse 2",
+        transport: "Bluetooth",
+        primaryUsagePage: 13,
+        primaryUsage: 12,
+        deviceUsagePairs: [["DeviceUsagePage": 1, "DeviceUsage": 2]],
+        pointerResolutionFixed: 104_595_456
+    )
+
+    let backend = MockHIDBackend(services: [gamingKB, magicMouse])
+    let controller = MouseHIDController(backend: backend)
+
+    let filtered = controller.discoverMouseDevices(ignoreCompositeKeyboards: true)
+    expect(filtered.map(\.id) == ["reg:11"], "Gaming KB should be excluded when ignoreCompositeKeyboards=true")
+
+    let unfiltered = controller.discoverMouseDevices(ignoreCompositeKeyboards: false)
+    expect(unfiltered.map(\.id) == ["reg:10", "reg:11"], "Gaming KB should be included when ignoreCompositeKeyboards=false")
+    print("✅ testCompositeKeyboardFiltering")
+}
+
+func testPersistedBaselineAndAppProfileOverride() {
+    let suiteName = "com.mousesense.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let store = SettingsStore(userDefaults: defaults)
+    let originalBaseline = SystemBaseline(
+        initialAccelerationFixed: 196608, // 3.0
+        initialLinearScaling: false,
+        deviceResolutions: ["reg:2": 104_595_456]
+    )
+    store.saveBaseline(originalBaseline)
+
+    // Simulate dirty state left behind after a crash / SIGKILL
+    let dirtyBackend = MockHIDBackend(
+        services: [
+            HIDServiceSnapshot(
+                id: "reg:2",
+                product: "Magic Mouse 2",
+                transport: "Bluetooth",
+                primaryUsagePage: 13,
+                primaryUsage: 12,
+                deviceUsagePairs: [["DeviceUsagePage": 1, "DeviceUsage": 2]],
+                pointerResolutionFixed: 52_297_728
+            )
+        ],
+        globalAccelFixed: 393216, // dirty 6.0
+        globalLinearScaling: true,
+        legacyMouseAccel: 6.0
+    )
+
+    let loadedBaseline = store.loadBaseline()
+    let controller = MouseHIDController(backend: dirtyBackend, persistedBaseline: loadedBaseline)
+
+    let settings = MouseSettings(isEnabled: true, sensitivity: 2.0, disableAcceleration: true, acceleration: 1.5)
+    let figmaProfile = AppProfile(
+        bundleID: "com.figma.Desktop",
+        appName: "Figma",
+        sensitivity: 0.75,
+        disableAcceleration: false,
+        acceleration: 2.0
+    )
+
+    controller.apply(settings: settings, activeAppProfile: figmaProfile)
+    expect(dirtyBackend.globalLinearScaling == false, "Per-app profile should override disableAcceleration to false")
+    expect(dirtyBackend.globalAccelFixed == SensitivityMath.toFixed16_16(2.0), "Per-app profile should override acceleration to 2.0")
+
+    controller.apply(settings: settings, activeAppProfile: nil)
+    expect(dirtyBackend.globalLinearScaling == true, "Returning to global settings should restore linear=true")
+    expect(dirtyBackend.globalAccelFixed == SensitivityMath.toFixed16_16(2.4), "Returning to global settings should apply 2.0x linear")
+
+    controller.restoreSystemDefaults()
+    expect(dirtyBackend.globalAccelFixed == 196608, "Restore must revert to persisted 3.0 baseline despite dirty launch")
+    expect(dirtyBackend.globalLinearScaling == false, "Restore must revert to persisted linear=false")
+    expect(dirtyBackend.resolutionsByID["reg:2"] == 104_595_456, "Restore must revert to persisted device resolution")
+    print("✅ testPersistedBaselineAndAppProfileOverride")
+}
+
+func testBackwardCompatibleDecodingAndScrollMath() {
+    let v1Json = #"{"restoreOnQuit":true,"sensitivity":2,"acceleration":1.5,"isEnabled":true,"disableAcceleration":true}"#
+    let decoded = try? JSONDecoder().decode(MouseSettings.self, from: Data(v1Json.utf8))
+    expect(decoded != nil, "v1.0 JSON must decode cleanly into v1.1 MouseSettings")
+    expect(decoded?.sensitivity == 2.0, "v1.0 sensitivity preserved")
+    expect(decoded?.ignoreCompositeKeyboards == true, "Default ignoreCompositeKeyboards should be true")
+    expect(decoded?.globalHotkeyEnabled == true, "Default globalHotkeyEnabled should be true")
+    expect(decoded?.scroll.isEnabled == false, "Default scroll enhancer should be disabled")
+
+    expect(ScrollMath.transform(delta: 4.0, reverse: true, multiplier: 2.5) == -10.0, "Reverse + 2.5x scroll math")
+    expect(ScrollMath.transform(delta: 2.0, reverse: false, multiplier: 9.0) == 10.0, "Scroll multiplier should clamp to 5.0")
+    print("✅ testBackwardCompatibleDecodingAndScrollMath")
 }
 
 func testSettingsStoreRoundTrip() {
@@ -268,7 +368,12 @@ func testSettingsStoreRoundTrip() {
         sensitivity: 2.25,
         disableAcceleration: true,
         acceleration: 4.5,
-        restoreOnQuit: false
+        restoreOnQuit: false,
+        ignoreCompositeKeyboards: true,
+        globalHotkeyEnabled: false,
+        language: .en,
+        appProfiles: [AppProfile(bundleID: "com.apple.Safari", appName: "Safari", sensitivity: 1.5, disableAcceleration: true, acceleration: 1.5)],
+        scroll: ScrollSettings(isEnabled: true, reverseDirection: true, speedMultiplier: 2.0)
     )
     store.save(expected)
     expect(store.hasSavedSettings() == true, "Store should report saved settings")
@@ -315,11 +420,11 @@ func verifyLiveHID() {
 
     let initialAccelFixed = backend.getGlobalMouseAccelerationFixed()
     let initialLinear = backend.getGlobalLinearScaling()
-    let initialDevices = controller.discoverMouseDevices()
+    let initialDevices = controller.discoverMouseDevices(ignoreCompositeKeyboards: true)
 
     print("Initial HIDMouseAcceleration fixed: \(String(describing: initialAccelFixed))")
     print("Initial HIDUseLinearScalingMouseAcceleration: \(String(describing: initialLinear))")
-    print("Discovered mouse devices (\(initialDevices.count)):")
+    print("Discovered filtered mouse devices (\(initialDevices.count)):")
     for dev in initialDevices {
         print("  - \(dev.name) [\(dev.transport)] id=\(dev.id) baseline=\(dev.baselineResolutionFixed)")
     }
@@ -327,7 +432,6 @@ func verifyLiveHID() {
     expect(!initialDevices.isEmpty, "Expected at least 1 connected mouse pointer device")
     let targetDev = initialDevices.first
 
-    // Ensure original system values are always restored even if assertions fail.
     defer {
         let restored = controller.restoreSystemDefaults()
         let restoredAccel = backend.getGlobalMouseAccelerationFixed()
@@ -339,7 +443,6 @@ func verifyLiveHID() {
         }
     }
 
-    // Step A: Test linear mode ("跟手线性") at 2.0x -> HIDMouseAcceleration should scale to 2.4 (157286)
     let testA = MouseSettings(
         isEnabled: true,
         sensitivity: 2.0,
@@ -359,7 +462,6 @@ func verifyLiveHID() {
         print("Device \(magicDev.name) readback=\(String(describing: actualRes)) (baseline=\(magicDev.baselineResolutionFixed))")
     }
 
-    // Step B: Test linear mode OFF + acceleration 4.0 (> 3.0 system cap)
     let testB = MouseSettings(
         isEnabled: true,
         sensitivity: 1.0,
@@ -383,6 +485,9 @@ if CommandLine.arguments.contains("--verify-live-hid") {
     testSensitivityMathNoDrift()
     testDeviceDetectionAndBaselineRestoration()
     testMagicMouseLockedResolutionFallback()
+    testCompositeKeyboardFiltering()
+    testPersistedBaselineAndAppProfileOverride()
+    testBackwardCompatibleDecodingAndScrollMath()
     testSettingsStoreRoundTrip()
     testLaunchAgentLifecycle()
 }

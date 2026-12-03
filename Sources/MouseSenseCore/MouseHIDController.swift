@@ -228,11 +228,32 @@ public final class MouseHIDController {
     public private(set) var initialSystemAccelerationFixed: Int64
     public private(set) var initialLinearScaling: Bool
 
-    public init(backend: HIDBackend = IOKitHIDBackend()) {
+    public init(backend: HIDBackend = IOKitHIDBackend(), persistedBaseline: SystemBaseline? = nil) {
         self.backend = backend
-        self.initialSystemAccelerationFixed = backend.getGlobalMouseAccelerationFixed()
+        if let baseline = persistedBaseline {
+            self.initialSystemAccelerationFixed = baseline.initialAccelerationFixed
+            self.initialLinearScaling = baseline.initialLinearScaling
+            self.deviceBaselines = baseline.deviceResolutions
+        } else {
+            self.initialSystemAccelerationFixed = backend.getGlobalMouseAccelerationFixed()
+                ?? SensitivityMath.toFixed16_16(backend.getLegacyMouseAcceleration() ?? 3.0)
+            self.initialLinearScaling = backend.getGlobalLinearScaling() ?? false
+        }
+    }
+
+    public func exportBaseline() -> SystemBaseline {
+        SystemBaseline(
+            initialAccelerationFixed: initialSystemAccelerationFixed,
+            initialLinearScaling: initialLinearScaling,
+            deviceResolutions: deviceBaselines
+        )
+    }
+
+    public func resetCapturedBaseline() {
+        deviceBaselines.removeAll()
+        initialSystemAccelerationFixed = backend.getGlobalMouseAccelerationFixed()
             ?? SensitivityMath.toFixed16_16(backend.getLegacyMouseAcceleration() ?? 3.0)
-        self.initialLinearScaling = backend.getGlobalLinearScaling() ?? false
+        initialLinearScaling = backend.getGlobalLinearScaling() ?? false
     }
 
     /// Reads the current system mouse acceleration scalar (e.g. `3.0`).
@@ -243,14 +264,31 @@ public final class MouseHIDController {
         return backend.getLegacyMouseAcceleration() ?? 3.0
     }
 
-    /// Returns whether a service snapshot represents a mouse pointer device (excluding built-in trackpads).
-    public static func isMousePointerService(_ service: HIDServiceSnapshot) -> Bool {
-        guard service.pointerResolutionFixed != nil else { return false }
-        if service.accelerationType == "HIDTrackpadAcceleration" {
+    /// Returns whether a service appears to be a composite keyboard exposing a virtual pointer interface.
+    public static func isCompositeKeyboard(_ service: HIDServiceSnapshot) -> Bool {
+        let name = service.product.lowercased()
+        if name.contains("mouse") || name.contains("trackball") {
             return false
         }
-        let name = service.product.lowercased()
-        if name.contains("trackpad") && !name.contains("mouse") {
+        if name.contains("keyboard") || name.contains("keypad") || name.contains("keychron") || name.contains("hhkb") {
+            return true
+        }
+        let tokens = name.split { !$0.isLetter && !$0.isNumber }
+        if tokens.contains("kb") {
+            return true
+        }
+        return service.deviceUsagePairs.contains { pair in
+            pair["DeviceUsagePage"] == 1 && pair["DeviceUsage"] == 6
+        }
+    }
+
+    /// Returns whether a service snapshot represents a mouse pointer device (excluding built-in trackpads and optionally composite keyboards).
+    public static func isMousePointerService(_ service: HIDServiceSnapshot, ignoreCompositeKeyboards: Bool = true) -> Bool {
+        guard service.pointerResolutionFixed != nil else { return false }
+        if isExcludedTrackpad(service) {
+            return false
+        }
+        if ignoreCompositeKeyboards && isCompositeKeyboard(service) {
             return false
         }
         if service.primaryUsagePage == 1 && service.primaryUsage == 2 {
@@ -262,8 +300,10 @@ public final class MouseHIDController {
     }
 
     /// Discovers connected mouse pointer devices and captures their original baseline resolution.
-    public func discoverMouseDevices() -> [MouseDeviceInfo] {
-        let services = backend.listServices().filter(Self.isMousePointerService)
+    public func discoverMouseDevices(ignoreCompositeKeyboards: Bool = true) -> [MouseDeviceInfo] {
+        let services = backend.listServices().filter {
+            Self.isMousePointerService($0, ignoreCompositeKeyboards: ignoreCompositeKeyboards)
+        }
         return services.compactMap { service in
             guard let currentRes = service.pointerResolutionFixed else { return nil }
             let baseline = deviceBaselines[service.id] ?? currentRes
@@ -313,12 +353,14 @@ public final class MouseHIDController {
         }
     }
 
-    /// Applies the given settings to global mouse acceleration and every detected mouse device.
+    /// Applies the given settings (optionally overridden by an active app profile) to global mouse acceleration and detected mouse devices.
     @discardableResult
-    public func apply(settings: MouseSettings) -> ApplyReport {
+    public func apply(settings: MouseSettings, activeAppProfile: AppProfile? = nil) -> ApplyReport {
         var warnings: [String] = []
         let allServices = backend.listServices()
-        let mouseServices = allServices.filter(Self.isMousePointerService)
+        let mouseServices = allServices.filter {
+            Self.isMousePointerService($0, ignoreCompositeKeyboards: settings.ignoreCompositeKeyboards)
+        }
 
         // Capture any newly plugged-in mouse baseline before modifying its resolution.
         for service in mouseServices {
@@ -326,6 +368,16 @@ public final class MouseHIDController {
                 deviceBaselines[service.id] = res
             }
         }
+
+        // Restore any previously tracked services that are now filtered out (e.g. newly ignored composite keyboard).
+        let activeIDs = Set(mouseServices.map(\.id))
+        for (trackedID, baseline) in deviceBaselines where !activeIDs.contains(trackedID) {
+            _ = backend.setServicePointerResolution(serviceID: trackedID, value: baseline)
+        }
+
+        let effectiveSensitivity = activeAppProfile?.sensitivity ?? settings.sensitivity
+        let effectiveDisableAccel = activeAppProfile?.disableAcceleration ?? settings.disableAcceleration
+        let effectiveAccelSetting = activeAppProfile?.acceleration ?? settings.acceleration
 
         var appliedDevices: [MouseDeviceInfo] = []
         var globalApplied = false
@@ -363,17 +415,17 @@ public final class MouseHIDController {
             )
         }
 
-        let linearSuccess = backend.setGlobalLinearScaling(settings.disableAcceleration)
+        let linearSuccess = backend.setGlobalLinearScaling(effectiveDisableAccel)
         if !linearSuccess {
             warnings.append("未能写入线性加速度开关（HIDUseLinearScalingMouseAcceleration）。")
         }
 
-        if settings.disableAcceleration {
+        if effectiveDisableAccel {
             // Linear Mode: scale HIDMouseAcceleration linearly so both Magic Mouse 2 and USB mice respond uniformly
             let baseAccel = SensitivityMath.fromFixed16_16(initialSystemAccelerationFixed)
             let targetLinearAccel = SensitivityMath.linearAcceleration(
                 baselineAccel: baseAccel,
-                sensitivity: settings.sensitivity
+                sensitivity: effectiveSensitivity
             )
             effectiveLinearAccel = targetLinearAccel
             let accelFixed = SensitivityMath.toFixed16_16(targetLinearAccel)
@@ -407,7 +459,7 @@ public final class MouseHIDController {
 
             for service in mouseServices {
                 guard let baseline = deviceBaselines[service.id] ?? service.pointerResolutionFixed else { continue }
-                let targetRes = SensitivityMath.targetResolution(baselineFixed: baseline, sensitivity: settings.sensitivity)
+                let targetRes = SensitivityMath.targetResolution(baselineFixed: baseline, sensitivity: effectiveSensitivity)
                 let setOk = backend.setServicePointerResolution(serviceID: service.id, value: targetRes)
                 let readback = backend.getServicePointerResolution(serviceID: service.id) ?? baseline
                 if !setOk || (targetRes != baseline && abs(readback - targetRes) > 1024) {
@@ -432,8 +484,8 @@ public final class MouseHIDController {
                         )
                     )
                 }
-                let clampedAccel = SensitivityMath.clampAcceleration(settings.acceleration)
-                let clampedSens = SensitivityMath.clampSensitivity(settings.sensitivity)
+                let clampedAccel = SensitivityMath.clampAcceleration(effectiveAccelSetting)
+                let clampedSens = SensitivityMath.clampSensitivity(effectiveSensitivity)
                 targetAccel = min(max(clampedAccel * clampedSens, 0.0), SensitivityMath.maxLinearAcceleration)
             } else {
                 for item in provisionalDevices {
@@ -447,7 +499,7 @@ public final class MouseHIDController {
                         )
                     )
                 }
-                targetAccel = SensitivityMath.clampAcceleration(settings.acceleration)
+                targetAccel = SensitivityMath.clampAcceleration(effectiveAccelSetting)
             }
 
             let accelFixed = SensitivityMath.toFixed16_16(targetAccel)

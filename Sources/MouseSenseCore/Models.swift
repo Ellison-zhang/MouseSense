@@ -1,6 +1,75 @@
 import Foundation
 
-/// Persisted user configuration for mouse sensitivity and acceleration.
+/// UI language preference.
+public enum AppLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case zhHans
+    case en
+
+    public var id: String { rawValue }
+}
+
+/// Per-application pointer profile overriding global sensitivity and acceleration when active.
+public struct AppProfile: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { bundleID }
+    public let bundleID: String
+    public var appName: String
+    public var sensitivity: Double
+    public var disableAcceleration: Bool
+    public var acceleration: Double
+
+    public init(
+        bundleID: String,
+        appName: String,
+        sensitivity: Double,
+        disableAcceleration: Bool,
+        acceleration: Double
+    ) {
+        self.bundleID = bundleID
+        self.appName = appName
+        self.sensitivity = SensitivityMath.clampSensitivity(sensitivity)
+        self.disableAcceleration = disableAcceleration
+        self.acceleration = SensitivityMath.clampAcceleration(acceleration)
+    }
+}
+
+/// Optional scroll wheel enhancement settings (requires Accessibility permission when enabled).
+public struct ScrollSettings: Codable, Equatable, Sendable {
+    public static let speedRange: ClosedRange<Double> = 0.5...5.0
+
+    public var isEnabled: Bool
+    public var reverseDirection: Bool
+    public var speedMultiplier: Double
+
+    public init(
+        isEnabled: Bool = false,
+        reverseDirection: Bool = false,
+        speedMultiplier: Double = 1.0
+    ) {
+        self.isEnabled = isEnabled
+        self.reverseDirection = reverseDirection
+        self.speedMultiplier = ScrollMath.clampMultiplier(speedMultiplier)
+    }
+}
+
+/// Persisted initial system HID baseline so abnormal quits never corrupt restore defaults.
+public struct SystemBaseline: Codable, Equatable, Sendable {
+    public var initialAccelerationFixed: Int64
+    public var initialLinearScaling: Bool
+    public var deviceResolutions: [String: Int64]
+
+    public init(
+        initialAccelerationFixed: Int64,
+        initialLinearScaling: Bool,
+        deviceResolutions: [String: Int64] = [:]
+    ) {
+        self.initialAccelerationFixed = initialAccelerationFixed
+        self.initialLinearScaling = initialLinearScaling
+        self.deviceResolutions = deviceResolutions
+    }
+}
+
+/// Persisted user configuration for mouse sensitivity, acceleration, profiles, and scroll.
 public struct MouseSettings: Codable, Equatable, Sendable {
     public static let sensitivityRange: ClosedRange<Double> = 0.10...5.0
     public static let accelerationRange: ClosedRange<Double> = 0.0...10.0
@@ -10,19 +79,50 @@ public struct MouseSettings: Codable, Equatable, Sendable {
     public var disableAcceleration: Bool
     public var acceleration: Double
     public var restoreOnQuit: Bool
+    public var ignoreCompositeKeyboards: Bool
+    public var globalHotkeyEnabled: Bool
+    public var language: AppLanguage
+    public var appProfiles: [AppProfile]
+    public var scroll: ScrollSettings
 
     public init(
         isEnabled: Bool = true,
         sensitivity: Double = 1.0,
         disableAcceleration: Bool = false,
         acceleration: Double = 3.0,
-        restoreOnQuit: Bool = true
+        restoreOnQuit: Bool = true,
+        ignoreCompositeKeyboards: Bool = true,
+        globalHotkeyEnabled: Bool = true,
+        language: AppLanguage = .system,
+        appProfiles: [AppProfile] = [],
+        scroll: ScrollSettings = ScrollSettings()
     ) {
         self.isEnabled = isEnabled
         self.sensitivity = SensitivityMath.clampSensitivity(sensitivity)
         self.disableAcceleration = disableAcceleration
         self.acceleration = SensitivityMath.clampAcceleration(acceleration)
         self.restoreOnQuit = restoreOnQuit
+        self.ignoreCompositeKeyboards = ignoreCompositeKeyboards
+        self.globalHotkeyEnabled = globalHotkeyEnabled
+        self.language = language
+        self.appProfiles = appProfiles
+        self.scroll = scroll
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let rawSens = try container.decodeIfPresent(Double.self, forKey: .sensitivity) ?? 1.0
+        self.sensitivity = SensitivityMath.clampSensitivity(rawSens)
+        self.disableAcceleration = try container.decodeIfPresent(Bool.self, forKey: .disableAcceleration) ?? false
+        let rawAccel = try container.decodeIfPresent(Double.self, forKey: .acceleration) ?? 3.0
+        self.acceleration = SensitivityMath.clampAcceleration(rawAccel)
+        self.restoreOnQuit = try container.decodeIfPresent(Bool.self, forKey: .restoreOnQuit) ?? true
+        self.ignoreCompositeKeyboards = try container.decodeIfPresent(Bool.self, forKey: .ignoreCompositeKeyboards) ?? true
+        self.globalHotkeyEnabled = try container.decodeIfPresent(Bool.self, forKey: .globalHotkeyEnabled) ?? true
+        self.language = try container.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
+        self.appProfiles = try container.decodeIfPresent([AppProfile].self, forKey: .appProfiles) ?? []
+        self.scroll = try container.decodeIfPresent(ScrollSettings.self, forKey: .scroll) ?? ScrollSettings()
     }
 }
 
@@ -164,5 +264,17 @@ public enum SensitivityMath {
         let clampedSens = clampSensitivity(sensitivity)
         let raw = Int64((Double(baselineFixed) / clampedSens).rounded())
         return min(max(raw, minResolutionFixed), maxResolutionFixed)
+    }
+}
+
+/// Pure scroll delta math helper.
+public enum ScrollMath {
+    public static func clampMultiplier(_ value: Double) -> Double {
+        min(max(value, ScrollSettings.speedRange.lowerBound), ScrollSettings.speedRange.upperBound)
+    }
+
+    public static func transform(delta: Double, reverse: Bool, multiplier: Double) -> Double {
+        let sign = reverse ? -1.0 : 1.0
+        return delta * sign * clampMultiplier(multiplier)
     }
 }

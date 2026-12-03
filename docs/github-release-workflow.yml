@@ -1,0 +1,44 @@
+# Copy this file to `.github/workflows/release.yml` via GitHub Web UI (or push with a `workflow`-scoped PAT)
+name: Build and Release MouseSense
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Universal Binary, run tests, and package app bundle
+        run: |
+          chmod +x scripts/build_app.sh scripts/install_app.sh
+          ./scripts/build_app.sh
+          lipo -info dist/MouseSense.app/Contents/MacOS/MouseSense
+          codesign --verify --verbose dist/MouseSense.app
+
+      - name: Archive Universal Release Zip
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          ditto -c -k --keepParent dist/MouseSense.app "dist/MouseSense-${VERSION}-universal.zip"
+          shasum -a 256 "dist/MouseSense-${VERSION}-universal.zip"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MouseSense-Universal-macOS
+          path: dist/MouseSense-*-universal.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/MouseSense-*.zip
+          generate_release_notes: true
