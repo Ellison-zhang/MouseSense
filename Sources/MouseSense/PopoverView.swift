@@ -59,6 +59,7 @@ struct PopoverView: View {
     private var tabPicker: some View {
         Picker("", selection: $viewModel.selectedTab) {
             Text(t.tabPointer).tag(PopoverTab.pointer)
+            Text(t.tabButtons).tag(PopoverTab.buttons)
             Text(t.tabAppsAndScroll).tag(PopoverTab.appsAndScroll)
             Text(t.tabSettings).tag(PopoverTab.settings)
         }
@@ -71,6 +72,8 @@ struct PopoverView: View {
         switch viewModel.selectedTab {
         case .pointer:
             pointerTab
+        case .buttons:
+            buttonsTab
         case .appsAndScroll:
             appsAndScrollTab
         case .settings:
@@ -84,7 +87,7 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 ForEach(MousePreset.allCases) { preset in
-                    let isSelected = preset.matches(viewModel.settings) && viewModel.activeMatchedProfile == nil
+                    let isSelected = preset.matches(viewModel.settings) && viewModel.activeOverride == nil
                     Button {
                         viewModel.applyPreset(preset)
                     } label: {
@@ -103,27 +106,51 @@ struct PopoverView: View {
             }
 
             if let activeProfile = viewModel.activeMatchedProfile {
-                HStack(spacing: 6) {
-                    Image(systemName: "app.badge.checkmark")
-                        .font(.system(size: 11))
-                    Text(t.activeProfileBanner(activeProfile.appName))
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                    Text(String(format: "%.2f×", activeProfile.sensitivity))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.12))
+                profileBanner(
+                    icon: "app.badge.checkmark",
+                    text: t.activeProfileBanner(activeProfile.appName),
+                    sensitivity: activeProfile.sensitivity
                 )
-                .foregroundStyle(Color.accentColor)
+            } else if let deviceProfile = viewModel.activeDeviceProfile {
+                profileBanner(
+                    icon: "computermouse.fill",
+                    text: t.activeDeviceProfileBanner(deviceProfile.deviceName),
+                    sensitivity: deviceProfile.sensitivity
+                )
+            }
+
+            if viewModel.isPrecisionActive {
+                profileBanner(
+                    icon: "scope",
+                    text: t.precisionActiveBadge,
+                    sensitivity: viewModel.effectiveSensitivity * viewModel.settings.precision.scale
+                )
             }
 
             sensitivityCard
             accelerationCard
         }
+    }
+
+    /// Accent-colored status strip showing which override is currently active.
+    private func profileBanner(icon: String, text: String, sensitivity: Double) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+            Spacer()
+            Text(String(format: "%.2f×", sensitivity))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.accentColor.opacity(0.12))
+        )
+        .foregroundStyle(Color.accentColor)
     }
 
     private var sensitivityCard: some View {
@@ -336,32 +363,7 @@ struct PopoverView: View {
             if viewModel.settings.scroll.isEnabled {
                 Divider()
 
-                if !viewModel.isAccessibilityTrusted {
-                    HStack(spacing: 6) {
-                        Image(systemName: "hand.raised.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                        Text(t.scrollNeedAccessibility)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button(t.scrollGrantPermission) {
-                            viewModel.requestAccessibilityPermission()
-                        }
-                        .font(.system(size: 10))
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        Button(t.scrollRecheck) {
-                            viewModel.refreshAccessibilityStatus()
-                        }
-                        .font(.system(size: 10))
-                        .buttonStyle(.borderless)
-                    }
-                } else {
-                    Label(t.scrollPermissionGranted, systemImage: "checkmark.shield.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.green)
-                }
+                accessibilityBanner
 
                 Toggle(t.scrollReverseToggle, isOn: $viewModel.settings.scroll.reverseDirection)
                     .toggleStyle(.checkbox)
@@ -379,6 +381,34 @@ struct PopoverView: View {
                     in: ScrollSettings.speedRange,
                     step: 0.1
                 )
+
+                Divider()
+
+                Toggle(t.smoothScrollToggle, isOn: $viewModel.settings.scroll.smoothScrolling)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                if viewModel.settings.scroll.smoothScrolling {
+                    labeledSlider(
+                        t.smoothnessLabel,
+                        value: $viewModel.settings.scroll.smoothness,
+                        range: ScrollSettings.smoothnessRange,
+                        step: 0.05,
+                        format: "%.2f"
+                    )
+                }
+
+                Toggle(t.wheelAccelToggle, isOn: $viewModel.settings.scroll.wheelAcceleration)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                if viewModel.settings.scroll.wheelAcceleration {
+                    labeledSlider(
+                        t.wheelAccelStrengthLabel,
+                        value: $viewModel.settings.scroll.accelerationStrength,
+                        range: ScrollSettings.accelerationStrengthRange,
+                        step: 0.1,
+                        format: "%.1f"
+                    )
+                }
             }
         }
         .padding(10)
@@ -386,6 +416,150 @@ struct PopoverView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
         )
+    }
+
+    // MARK: - Tab: Buttons & Precision
+
+    private var buttonsTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if viewModel.settings.buttons.isEnabled || viewModel.settings.precision.isEnabled {
+                accessibilityBanner
+            }
+            buttonMappingCard
+            precisionCard
+        }
+    }
+
+    private var buttonMappingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $viewModel.settings.buttons.isEnabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(t.buttonsTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(t.buttonsSubtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if viewModel.settings.buttons.isEnabled {
+                Divider()
+                actionPicker(t.backButton, selection: $viewModel.settings.buttons.backAction)
+                actionPicker(t.forwardButton, selection: $viewModel.settings.buttons.forwardAction)
+                actionPicker(t.middleButton, selection: $viewModel.settings.buttons.middleAction)
+            }
+        }
+        .modifier(CardBackground())
+    }
+
+    private var precisionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $viewModel.settings.precision.isEnabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(t.precisionTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(t.precisionSubtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if viewModel.settings.precision.isEnabled {
+                Divider()
+                HStack {
+                    Text(t.precisionModifierLabel)
+                        .font(.system(size: 11, weight: .medium))
+                    Spacer()
+                    Picker("", selection: $viewModel.settings.precision.modifier) {
+                        ForEach(PrecisionModifier.allCases) { modifier in
+                            Text(modifier.symbol).tag(modifier)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 190)
+                    .controlSize(.small)
+                }
+                labeledSlider(
+                    t.precisionScaleLabel,
+                    value: $viewModel.settings.precision.scale,
+                    range: PrecisionSettings.scaleRange,
+                    step: 0.05,
+                    format: "%.2f×"
+                )
+            }
+        }
+        .modifier(CardBackground())
+    }
+
+    private func actionPicker(_ title: String, selection: Binding<MouseButtonAction>) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+            Spacer()
+            Picker("", selection: selection) {
+                ForEach(MouseButtonAction.allCases) { action in
+                    Text(t.actionName(action)).tag(action)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 150)
+            .controlSize(.small)
+        }
+    }
+
+    /// Title + value readout + slider row used by the newer cards.
+    private func labeledSlider(
+        _ title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double,
+        format: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                Spacer()
+                Text(String(format: format, value.wrappedValue))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            }
+            Slider(value: value, in: range, step: step)
+        }
+    }
+
+    @ViewBuilder
+    private var accessibilityBanner: some View {
+        if !viewModel.isAccessibilityTrusted {
+            HStack(spacing: 6) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                Text(t.scrollNeedAccessibility)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button(t.scrollGrantPermission) {
+                    viewModel.requestAccessibilityPermission()
+                }
+                .font(.system(size: 10))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                Button(t.scrollRecheck) {
+                    viewModel.refreshAccessibilityStatus()
+                }
+                .font(.system(size: 10))
+                .buttonStyle(.borderless)
+            }
+        } else {
+            Label(t.scrollPermissionGranted, systemImage: "checkmark.shield.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.green)
+        }
     }
 
     // MARK: - Tab 3: Settings
@@ -412,20 +586,11 @@ struct PopoverView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(viewModel.devices) { dev in
-                        HStack {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 6, height: 6)
-                            Text(dev.name)
-                                .font(.system(size: 11, weight: .medium))
-                            Spacer()
-                            if !dev.transport.isEmpty {
-                                Text(dev.transport)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        deviceRow(dev)
                     }
+                    Text(t.deviceProfileHint)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
                 }
 
                 Toggle(t.ignoreKeyboardsToggle, isOn: $viewModel.settings.ignoreCompositeKeyboards)
@@ -457,6 +622,14 @@ struct PopoverView: View {
                 .font(.system(size: 11))
 
                 Toggle(t.restoreOnQuit, isOn: $viewModel.settings.restoreOnQuit)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+
+                Toggle(t.showBatteryToggle, isOn: $viewModel.settings.showBatteryInMenuBar)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+
+                Toggle(t.lowBatteryAlertToggle, isOn: $viewModel.settings.lowBatteryAlert)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
 
@@ -492,6 +665,63 @@ struct PopoverView: View {
         }
     }
 
+    /// One detected mouse: status, battery, transport and per-device profile actions.
+    private func deviceRow(_ dev: MouseDeviceInfo) -> some View {
+        let profile = viewModel.deviceProfile(for: dev)
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(Color.green)
+                .frame(width: 6, height: 6)
+            Text(dev.name)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+            if let battery = viewModel.battery(for: dev) {
+                Label("\(battery.percent)%", systemImage: batterySymbol(battery.percent))
+                    .font(.system(size: 10))
+                    .foregroundStyle(battery.percent <= 15 ? Color.red : Color.secondary)
+            }
+            Spacer()
+            if let profile {
+                Text(String(format: "%.2f×", profile.sensitivity))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.accentColor)
+            } else if !dev.transport.isEmpty {
+                Text(dev.transport)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            Button {
+                viewModel.saveProfile(for: dev)
+            } label: {
+                Image(systemName: profile == nil ? "pin" : "arrow.triangle.2.circlepath")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(.borderless)
+            .help(profile == nil ? t.saveDeviceProfile : t.updateDeviceProfile)
+            if profile != nil {
+                Button {
+                    viewModel.removeDeviceProfile(deviceKey: dev.stableKey)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(t.removeDeviceProfile)
+            }
+        }
+    }
+
+    private func batterySymbol(_ percent: Int) -> String {
+        switch percent {
+        case ..<13: return "battery.0percent"
+        case ..<38: return "battery.25percent"
+        case ..<63: return "battery.50percent"
+        case ..<88: return "battery.75percent"
+        default: return "battery.100percent"
+        }
+    }
+
     // MARK: - Warnings & Footer
 
     @ViewBuilder
@@ -512,6 +742,12 @@ struct PopoverView: View {
             )
         }
 
+        if let tapWarning = viewModel.tapPermissionWarning, viewModel.selectedTab == .pointer {
+            Label(tapWarning, systemImage: "hand.raised.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+        }
+
         if let launchErr = viewModel.launchAgentError {
             Label(launchErr, systemImage: "exclamationmark.circle.fill")
                 .font(.system(size: 10))
@@ -523,7 +759,7 @@ struct PopoverView: View {
         VStack(spacing: 8) {
             Divider()
             HStack {
-                Text("v1.1.0 · ⌥⌘M")
+                Text("v1.2.0 · ⌥⌘M")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.tertiary)
 
@@ -544,5 +780,17 @@ struct PopoverView: View {
                 .controlSize(.small)
             }
         }
+    }
+}
+
+/// Shared rounded card styling used by the panel sections.
+private struct CardBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+            )
     }
 }

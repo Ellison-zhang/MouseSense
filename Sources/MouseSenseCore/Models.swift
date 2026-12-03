@@ -9,8 +9,15 @@ public enum AppLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+/// Common pointer feel shared by app-specific and device-specific override profiles.
+public protocol PointerOverride {
+    var sensitivity: Double { get }
+    var disableAcceleration: Bool { get }
+    var acceleration: Double { get }
+}
+
 /// Per-application pointer profile overriding global sensitivity and acceleration when active.
-public struct AppProfile: Codable, Identifiable, Equatable, Sendable {
+public struct AppProfile: Codable, Identifiable, Equatable, Sendable, PointerOverride {
     public var id: String { bundleID }
     public let bundleID: String
     public var appName: String
@@ -33,22 +40,192 @@ public struct AppProfile: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Device-specific pointer profile applied while that mouse is the active connected device.
+public struct DeviceProfile: Codable, Identifiable, Equatable, Sendable, PointerOverride {
+    public var id: String { deviceKey }
+    public let deviceKey: String
+    public var deviceName: String
+    public var sensitivity: Double
+    public var disableAcceleration: Bool
+    public var acceleration: Double
+
+    public init(
+        deviceKey: String,
+        deviceName: String,
+        sensitivity: Double,
+        disableAcceleration: Bool,
+        acceleration: Double
+    ) {
+        self.deviceKey = deviceKey
+        self.deviceName = deviceName
+        self.sensitivity = SensitivityMath.clampSensitivity(sensitivity)
+        self.disableAcceleration = disableAcceleration
+        self.acceleration = SensitivityMath.clampAcceleration(acceleration)
+    }
+}
+
 /// Optional scroll wheel enhancement settings (requires Accessibility permission when enabled).
 public struct ScrollSettings: Codable, Equatable, Sendable {
     public static let speedRange: ClosedRange<Double> = 0.5...5.0
+    public static let smoothnessRange: ClosedRange<Double> = 0.2...0.9
+    public static let accelerationStrengthRange: ClosedRange<Double> = 0.2...3.0
 
     public var isEnabled: Bool
     public var reverseDirection: Bool
     public var speedMultiplier: Double
+    /// Converts discrete wheel notches into eased pixel scrolling.
+    public var smoothScrolling: Bool
+    /// Fraction of remaining distance kept per animation frame (higher = longer glide).
+    public var smoothness: Double
+    /// Enlarges scroll distance when the wheel is spun quickly.
+    public var wheelAcceleration: Bool
+    public var accelerationStrength: Double
 
     public init(
         isEnabled: Bool = false,
         reverseDirection: Bool = false,
-        speedMultiplier: Double = 1.0
+        speedMultiplier: Double = 1.0,
+        smoothScrolling: Bool = false,
+        smoothness: Double = 0.6,
+        wheelAcceleration: Bool = false,
+        accelerationStrength: Double = 1.0
     ) {
         self.isEnabled = isEnabled
         self.reverseDirection = reverseDirection
         self.speedMultiplier = ScrollMath.clampMultiplier(speedMultiplier)
+        self.smoothScrolling = smoothScrolling
+        self.smoothness = ScrollMath.clamp(smoothness, to: Self.smoothnessRange)
+        self.wheelAcceleration = wheelAcceleration
+        self.accelerationStrength = ScrollMath.clamp(accelerationStrength, to: Self.accelerationStrengthRange)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            isEnabled: try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false,
+            reverseDirection: try c.decodeIfPresent(Bool.self, forKey: .reverseDirection) ?? false,
+            speedMultiplier: try c.decodeIfPresent(Double.self, forKey: .speedMultiplier) ?? 1.0,
+            smoothScrolling: try c.decodeIfPresent(Bool.self, forKey: .smoothScrolling) ?? false,
+            smoothness: try c.decodeIfPresent(Double.self, forKey: .smoothness) ?? 0.6,
+            wheelAcceleration: try c.decodeIfPresent(Bool.self, forKey: .wheelAcceleration) ?? false,
+            accelerationStrength: try c.decodeIfPresent(Double.self, forKey: .accelerationStrength) ?? 1.0
+        )
+    }
+
+    /// Whether any option actually requires intercepting scroll events.
+    public var needsInterception: Bool {
+        isEnabled && (reverseDirection || abs(speedMultiplier - 1.0) > 0.01 || smoothScrolling || wheelAcceleration)
+    }
+}
+
+/// System actions that can be bound to extra mouse buttons.
+public enum MouseButtonAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case browserBack
+    case browserForward
+    case missionControl
+    case appWindows
+    case spaceLeft
+    case spaceRight
+    case showDesktop
+
+    public var id: String { rawValue }
+}
+
+/// Mapping of middle / back / forward mouse buttons to system actions.
+public struct ButtonSettings: Codable, Equatable, Sendable {
+    /// CGEvent button numbers: 2 = middle, 3 = back (side), 4 = forward (side).
+    public static let middleButton: Int64 = 2
+    public static let backButton: Int64 = 3
+    public static let forwardButton: Int64 = 4
+
+    public var isEnabled: Bool
+    public var middleAction: MouseButtonAction
+    public var backAction: MouseButtonAction
+    public var forwardAction: MouseButtonAction
+
+    public init(
+        isEnabled: Bool = false,
+        middleAction: MouseButtonAction = .none,
+        backAction: MouseButtonAction = .browserBack,
+        forwardAction: MouseButtonAction = .browserForward
+    ) {
+        self.isEnabled = isEnabled
+        self.middleAction = middleAction
+        self.backAction = backAction
+        self.forwardAction = forwardAction
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            isEnabled: try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false,
+            middleAction: try c.decodeIfPresent(MouseButtonAction.self, forKey: .middleAction) ?? .none,
+            backAction: try c.decodeIfPresent(MouseButtonAction.self, forKey: .backAction) ?? .browserBack,
+            forwardAction: try c.decodeIfPresent(MouseButtonAction.self, forKey: .forwardAction) ?? .browserForward
+        )
+    }
+
+    /// Returns the bound action for a CGEvent button number (`.none` means pass through).
+    public func action(forButtonNumber number: Int64) -> MouseButtonAction {
+        guard isEnabled else { return .none }
+        switch number {
+        case Self.middleButton: return middleAction
+        case Self.backButton: return backAction
+        case Self.forwardButton: return forwardAction
+        default: return .none
+        }
+    }
+
+    /// Whether at least one button is remapped and interception is required.
+    public var needsInterception: Bool {
+        isEnabled && [middleAction, backAction, forwardAction].contains { $0 != .none }
+    }
+}
+
+/// Modifier key that temporarily activates precision (slow pointer) mode while held.
+public enum PrecisionModifier: String, Codable, CaseIterable, Identifiable, Sendable {
+    case option
+    case control
+    case shift
+    case command
+    case fn
+
+    public var id: String { rawValue }
+
+    public var symbol: String {
+        switch self {
+        case .option: return "⌥"
+        case .control: return "⌃"
+        case .shift: return "⇧"
+        case .command: return "⌘"
+        case .fn: return "fn"
+        }
+    }
+}
+
+/// Hold-to-slow precision mode settings (sniping / pixel work).
+public struct PrecisionSettings: Codable, Equatable, Sendable {
+    public static let scaleRange: ClosedRange<Double> = 0.1...0.9
+
+    public var isEnabled: Bool
+    public var modifier: PrecisionModifier
+    /// Multiplier applied to the effective sensitivity while the modifier is held.
+    public var scale: Double
+
+    public init(isEnabled: Bool = false, modifier: PrecisionModifier = .option, scale: Double = 0.35) {
+        self.isEnabled = isEnabled
+        self.modifier = modifier
+        self.scale = ScrollMath.clamp(scale, to: Self.scaleRange)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            isEnabled: try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false,
+            modifier: try c.decodeIfPresent(PrecisionModifier.self, forKey: .modifier) ?? .option,
+            scale: try c.decodeIfPresent(Double.self, forKey: .scale) ?? 0.35
+        )
     }
 }
 
@@ -84,6 +261,11 @@ public struct MouseSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage
     public var appProfiles: [AppProfile]
     public var scroll: ScrollSettings
+    public var buttons: ButtonSettings
+    public var precision: PrecisionSettings
+    public var deviceProfiles: [DeviceProfile]
+    public var showBatteryInMenuBar: Bool
+    public var lowBatteryAlert: Bool
 
     public init(
         isEnabled: Bool = true,
@@ -95,7 +277,12 @@ public struct MouseSettings: Codable, Equatable, Sendable {
         globalHotkeyEnabled: Bool = true,
         language: AppLanguage = .system,
         appProfiles: [AppProfile] = [],
-        scroll: ScrollSettings = ScrollSettings()
+        scroll: ScrollSettings = ScrollSettings(),
+        buttons: ButtonSettings = ButtonSettings(),
+        precision: PrecisionSettings = PrecisionSettings(),
+        deviceProfiles: [DeviceProfile] = [],
+        showBatteryInMenuBar: Bool = true,
+        lowBatteryAlert: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.sensitivity = SensitivityMath.clampSensitivity(sensitivity)
@@ -107,6 +294,11 @@ public struct MouseSettings: Codable, Equatable, Sendable {
         self.language = language
         self.appProfiles = appProfiles
         self.scroll = scroll
+        self.buttons = buttons
+        self.precision = precision
+        self.deviceProfiles = deviceProfiles
+        self.showBatteryInMenuBar = showBatteryInMenuBar
+        self.lowBatteryAlert = lowBatteryAlert
     }
 
     public init(from decoder: Decoder) throws {
@@ -123,6 +315,16 @@ public struct MouseSettings: Codable, Equatable, Sendable {
         self.language = try container.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
         self.appProfiles = try container.decodeIfPresent([AppProfile].self, forKey: .appProfiles) ?? []
         self.scroll = try container.decodeIfPresent(ScrollSettings.self, forKey: .scroll) ?? ScrollSettings()
+        self.buttons = try container.decodeIfPresent(ButtonSettings.self, forKey: .buttons) ?? ButtonSettings()
+        self.precision = try container.decodeIfPresent(PrecisionSettings.self, forKey: .precision) ?? PrecisionSettings()
+        self.deviceProfiles = try container.decodeIfPresent([DeviceProfile].self, forKey: .deviceProfiles) ?? []
+        self.showBatteryInMenuBar = try container.decodeIfPresent(Bool.self, forKey: .showBatteryInMenuBar) ?? true
+        self.lowBatteryAlert = try container.decodeIfPresent(Bool.self, forKey: .lowBatteryAlert) ?? true
+    }
+
+    /// Whether any feature needs the CGEventTap (and therefore Accessibility permission).
+    public var needsEventTap: Bool {
+        isEnabled && (scroll.needsInterception || buttons.needsInterception || precision.isEnabled)
     }
 }
 
@@ -189,19 +391,29 @@ public struct MouseDeviceInfo: Identifiable, Equatable, Sendable {
     public let transport: String
     public let baselineResolutionFixed: Int64
     public let currentResolutionFixed: Int64
+    /// Reconnect-stable identity (vendor:product:name); registry IDs change on every reconnect.
+    public let stableKey: String
 
     public init(
         id: String,
         name: String,
         transport: String,
         baselineResolutionFixed: Int64,
-        currentResolutionFixed: Int64
+        currentResolutionFixed: Int64,
+        vendorID: Int? = nil,
+        productID: Int? = nil
     ) {
         self.id = id
         self.name = name
         self.transport = transport
         self.baselineResolutionFixed = baselineResolutionFixed
         self.currentResolutionFixed = currentResolutionFixed
+        self.stableKey = Self.makeStableKey(vendorID: vendorID, productID: productID, name: name)
+    }
+
+    /// Builds the reconnect-stable device key used by `DeviceProfile`.
+    public static func makeStableKey(vendorID: Int?, productID: Int?, name: String) -> String {
+        "\(vendorID ?? 0):\(productID ?? 0):\(name)"
     }
 
     public var effectiveSensitivity: Double {
@@ -276,5 +488,33 @@ public enum ScrollMath {
     public static func transform(delta: Double, reverse: Bool, multiplier: Double) -> Double {
         let sign = reverse ? -1.0 : 1.0
         return delta * sign * clampMultiplier(multiplier)
+    }
+
+    /// Clamps a value into a closed range.
+    public static func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
+        min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    /// Wheel acceleration factor: grows with the number of rapid consecutive notches (streak).
+    public static func accelerationFactor(streak: Int, strength: Double) -> Double {
+        let cappedStreak = Double(min(max(streak, 0), 10))
+        return 1.0 + clamp(strength, to: ScrollSettings.accelerationStrengthRange) * cappedStreak * 0.15
+    }
+
+    /// One easing frame of smooth scrolling: returns the distance to emit now and what remains.
+    /// Remaining distance below half a pixel is flushed entirely so the animation terminates.
+    public static func smoothStep(remaining: Double, smoothness: Double) -> (emit: Double, remaining: Double) {
+        guard abs(remaining) >= 0.5 else { return (remaining, 0) }
+        let keep = clamp(smoothness, to: ScrollSettings.smoothnessRange)
+        let emit = remaining * (1.0 - keep)
+        return (emit, remaining - emit)
+    }
+
+    /// Adds a new wheel impulse to the pending distance; reversing direction cancels leftover glide.
+    public static func accumulate(remaining: Double, impulse: Double) -> Double {
+        if remaining != 0 && impulse != 0 && (remaining > 0) != (impulse > 0) {
+            return impulse
+        }
+        return remaining + impulse
     }
 }

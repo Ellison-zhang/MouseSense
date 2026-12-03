@@ -45,6 +45,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusIcon(enabled: enabled)
             }
             .store(in: &cancellables)
+
+        viewModel.$batteries
+            .combineLatest(viewModel.$settings.map(\.showBatteryInMenuBar).removeDuplicates())
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in
+                self?.updateBatteryTitle()
+            }
+            .store(in: &cancellables)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -177,6 +185,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(eventMonitor)
             self.eventMonitor = nil
         }
+    }
+
+    /// Shows the lowest connected mouse battery percentage next to the menu bar icon.
+    private func updateBatteryTitle() {
+        guard let button = statusItem.button else { return }
+        guard viewModel.settings.showBatteryInMenuBar, let battery = viewModel.primaryBattery else {
+            button.attributedTitle = NSAttributedString(string: "")
+            button.imagePosition = .imageOnly
+            return
+        }
+        let color: NSColor = battery.percent <= 15 ? .systemRed : .labelColor
+        button.attributedTitle = NSAttributedString(
+            string: " \(battery.percent)%",
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+                .foregroundColor: color
+            ]
+        )
+        button.imagePosition = .imageLeft
     }
 
     private func updateStatusIcon(enabled: Bool) {

@@ -5,46 +5,73 @@ import SwiftUI
 
 enum PopoverTab: String, CaseIterable, Identifiable {
     case pointer
+    case buttons
     case appsAndScroll
     case settings
 
     var id: String { rawValue }
 }
 
+/// Everything that determines the HID output; identical signatures skip redundant HID writes.
+private struct ApplySignature: Equatable {
+    let isEnabled: Bool
+    let sensitivity: Double
+    let disableAcceleration: Bool
+    let acceleration: Double
+    let ignoreCompositeKeyboards: Bool
+    let sensitivityScale: Double
+    let deviceIDs: [String]
+}
+
 @MainActor
 final class MouseSenseViewModel: ObservableObject {
+    private static let applyDebounce: TimeInterval = 0.03
+    private static let saveDebounce: TimeInterval = 0.5
+    private static let batteryPollInterval: TimeInterval = 300
+    private static let lowBatteryThreshold = 15
+    private static let lowBatteryRearmThreshold = 25
+
     @Published var selectedTab: PopoverTab = .pointer
     @Published var settings: MouseSettings {
         didSet {
             guard !isBootstrapping else { return }
-            store.save(settings)
+            scheduleSave()
             if oldValue.globalHotkeyEnabled != settings.globalHotkeyEnabled {
                 syncHotkeyMonitor()
             }
-            if oldValue.scroll != settings.scroll || oldValue.isEnabled != settings.isEnabled {
-                syncScrollTap()
+            if MouseEventTap.Configuration(settings: oldValue) != MouseEventTap.Configuration(settings: settings) {
+                syncEventTap()
             }
-            applyCurrentSettings()
+            scheduleApply()
         }
     }
 
     @Published var launchAtLogin: Bool = false
     @Published private(set) var devices: [MouseDeviceInfo] = []
+    @Published private(set) var batteries: [MouseBatteryInfo] = []
     @Published private(set) var lastReport: ApplyReport?
     @Published private(set) var frontmostApp: (bundleID: String, appName: String)?
     @Published private(set) var isAccessibilityTrusted: Bool = false
+    @Published private(set) var isPrecisionActive: Bool = false
     @Published var launchAgentError: String?
-    @Published var scrollPermissionWarning: String?
+    @Published var tapPermissionWarning: String?
 
     private let hidController: MouseHIDController
     private let store: SettingsStore
     private let launchAgentManager: LaunchAgentManager
     private let hotkeyManager: GlobalHotkeyManager
-    private let scrollTap: ScrollEventTap
+    private let eventTap: MouseEventTap
     private let hudToast: HUDToastController
     private var deviceMonitor: HIDDeviceMonitor?
     private var appMonitor: ActiveAppMonitor?
+    private var batteryTimer: Timer?
     private var isBootstrapping = true
+    private var lastAppliedSignature: ApplySignature?
+    private var pendingApply: DispatchWorkItem?
+    private var pendingSave: DispatchWorkItem?
+    /// Most recently connected mouse; its device profile wins when several profiled mice are present.
+    private var preferredDeviceKey: String?
+    private var lowBatteryAlerted: Set<String> = []
 
     init(
         hidController: MouseHIDController? = nil,
@@ -55,7 +82,7 @@ final class MouseSenseViewModel: ObservableObject {
         self.store = store
         self.launchAgentManager = launchAgentManager
         self.hotkeyManager = GlobalHotkeyManager()
-        self.scrollTap = ScrollEventTap()
+        self.eventTap = MouseEventTap()
         self.hudToast = HUDToastController()
 
         let persistedBaseline = store.loadBaseline()
@@ -76,7 +103,7 @@ final class MouseSenseViewModel: ObservableObject {
         }
 
         self.launchAtLogin = launchAgentManager.isEnabled()
-        self.isAccessibilityTrusted = enableSystemMonitors ? ScrollEventTap.isAccessibilityTrusted(prompt: false) : false
+        self.isAccessibilityTrusted = enableSystemMonitors ? MouseEventTap.isAccessibilityTrusted(prompt: false) : false
         self.isBootstrapping = false
 
         refreshDevices()
@@ -85,28 +112,11 @@ final class MouseSenseViewModel: ObservableObject {
         }
 
         if enableSystemMonitors {
-            let appMon = ActiveAppMonitor { [weak self] bundleID, appName in
-                Task { @MainActor in
-                    self?.handleFrontmostAppChanged(bundleID: bundleID, appName: appName)
-                }
-            }
-            appMon.start()
-            self.appMonitor = appMon
-
-            let devMon = HIDDeviceMonitor { [weak self] in
-                Task { @MainActor in
-                    self?.handleTopologyOrWake()
-                }
-            }
-            devMon.start()
-            self.deviceMonitor = devMon
-
-            syncHotkeyMonitor()
-            syncScrollTap()
+            startSystemMonitors()
         }
 
         if store.hasSavedSettings() {
-            applyCurrentSettings()
+            applyCurrentSettings(force: true)
         }
     }
 
@@ -114,18 +124,42 @@ final class MouseSenseViewModel: ObservableObject {
         L10n(language: settings.language)
     }
 
+    // MARK: - Effective profile resolution
+
     var activeMatchedProfile: AppProfile? {
         guard settings.isEnabled, let bundleID = frontmostApp?.bundleID else { return nil }
         return settings.appProfiles.first { $0.bundleID == bundleID }
     }
 
+    /// Device profile of the preferred (latest connected) mouse, else of any connected profiled mouse.
+    var activeDeviceProfile: DeviceProfile? {
+        guard settings.isEnabled, !settings.deviceProfiles.isEmpty else { return nil }
+        let connected = Set(devices.map(\.stableKey))
+        if let preferred = preferredDeviceKey, connected.contains(preferred),
+           let profile = settings.deviceProfiles.first(where: { $0.deviceKey == preferred }) {
+            return profile
+        }
+        return settings.deviceProfiles.first { connected.contains($0.deviceKey) }
+    }
+
+    /// App profiles take priority over device profiles.
+    var activeOverride: (any PointerOverride)? {
+        activeMatchedProfile ?? activeDeviceProfile
+    }
+
     var effectiveSensitivity: Double {
-        activeMatchedProfile?.sensitivity ?? settings.sensitivity
+        activeOverride?.sensitivity ?? settings.sensitivity
     }
 
     var effectiveDisableAcceleration: Bool {
-        activeMatchedProfile?.disableAcceleration ?? settings.disableAcceleration
+        activeOverride?.disableAcceleration ?? settings.disableAcceleration
     }
+
+    private var sensitivityScale: Double {
+        isPrecisionActive ? settings.precision.scale : 1.0
+    }
+
+    // MARK: - Devices & battery
 
     var activeDeviceSummary: String {
         if let primary = devices.first(where: { $0.name.localizedCaseInsensitiveContains("mouse") }) ?? devices.first {
@@ -141,15 +175,50 @@ final class MouseSenseViewModel: ObservableObject {
         !devices.isEmpty
     }
 
-    func refreshDevices() {
-        devices = hidController.discoverMouseDevices(ignoreCompositeKeyboards: settings.ignoreCompositeKeyboards)
-        store.saveBaseline(hidController.exportBaseline())
+    /// Lowest battery among connected mice (falls back to any reporting mouse).
+    var primaryBattery: MouseBatteryInfo? {
+        let matched = devices.compactMap { BatteryReader.match($0, in: batteries) }
+        return (matched.isEmpty ? batteries : matched).min { $0.percent < $1.percent }
     }
 
-    func applyCurrentSettings() {
-        let report = hidController.apply(settings: settings, activeAppProfile: activeMatchedProfile)
+    func battery(for device: MouseDeviceInfo) -> MouseBatteryInfo? {
+        BatteryReader.match(device, in: batteries)
+    }
+
+    func refreshDevices() {
+        updateDevices(hidController.discoverMouseDevices(ignoreCompositeKeyboards: settings.ignoreCompositeKeyboards))
+        store.saveBaseline(hidController.exportBaseline())
+        refreshBatteries()
+    }
+
+    func refreshBatteries() {
+        batteries = BatteryReader.readMouseBatteries()
+        checkLowBattery()
+    }
+
+    // MARK: - Applying
+
+    /// Applies settings to HID, skipping the write when nothing relevant changed unless `force` is set.
+    func applyCurrentSettings(force: Bool = false) {
+        pendingApply?.cancel()
+        pendingApply = nil
+        let override = activeOverride
+        let signature = ApplySignature(
+            isEnabled: settings.isEnabled,
+            sensitivity: override?.sensitivity ?? settings.sensitivity,
+            disableAcceleration: override?.disableAcceleration ?? settings.disableAcceleration,
+            acceleration: override?.acceleration ?? settings.acceleration,
+            ignoreCompositeKeyboards: settings.ignoreCompositeKeyboards,
+            sensitivityScale: sensitivityScale,
+            deviceIDs: devices.map(\.id)
+        )
+        if !force && signature == lastAppliedSignature {
+            return
+        }
+        let report = hidController.apply(settings: settings, activeAppProfile: override, sensitivityScale: sensitivityScale)
         lastReport = report
-        devices = report.appliedDevices
+        updateDevices(report.appliedDevices)
+        lastAppliedSignature = signature
         store.saveBaseline(hidController.exportBaseline())
     }
 
@@ -200,16 +269,44 @@ final class MouseSenseViewModel: ObservableObject {
         settings = updated
     }
 
-    // MARK: - Accessibility & Scroll
+    // MARK: - Per-Device Profiles
+
+    func deviceProfile(for device: MouseDeviceInfo) -> DeviceProfile? {
+        settings.deviceProfiles.first { $0.deviceKey == device.stableKey }
+    }
+
+    /// Stores the current global feel as this mouse's profile (replacing any existing one).
+    func saveProfile(for device: MouseDeviceInfo) {
+        var updated = settings
+        let profile = DeviceProfile(
+            deviceKey: device.stableKey,
+            deviceName: device.name,
+            sensitivity: settings.sensitivity,
+            disableAcceleration: settings.disableAcceleration,
+            acceleration: settings.acceleration
+        )
+        updated.deviceProfiles.removeAll { $0.deviceKey == device.stableKey }
+        updated.deviceProfiles.append(profile)
+        preferredDeviceKey = device.stableKey
+        settings = updated
+    }
+
+    func removeDeviceProfile(deviceKey: String) {
+        var updated = settings
+        updated.deviceProfiles.removeAll { $0.deviceKey == deviceKey }
+        settings = updated
+    }
+
+    // MARK: - Accessibility & Event Tap
 
     func refreshAccessibilityStatus() {
-        isAccessibilityTrusted = ScrollEventTap.isAccessibilityTrusted(prompt: false)
-        syncScrollTap()
+        isAccessibilityTrusted = MouseEventTap.isAccessibilityTrusted(prompt: false)
+        syncEventTap()
     }
 
     func requestAccessibilityPermission() {
-        isAccessibilityTrusted = ScrollEventTap.isAccessibilityTrusted(prompt: true)
-        syncScrollTap()
+        isAccessibilityTrusted = MouseEventTap.isAccessibilityTrusted(prompt: true)
+        syncEventTap()
     }
 
     // MARK: - LaunchAgent & Baseline
@@ -239,11 +336,14 @@ final class MouseSenseViewModel: ObservableObject {
         settings.disableAcceleration = hidController.initialLinearScaling
         settings.acceleration = sysAccel
         settings.scroll.isEnabled = false
+        settings.buttons.isEnabled = false
+        settings.precision.isEnabled = false
         isBootstrapping = false
-        store.save(settings)
-        syncScrollTap()
+        flushSave()
+        syncEventTap()
         lastReport = report
-        devices = report.appliedDevices
+        lastAppliedSignature = nil
+        updateDevices(report.appliedDevices)
     }
 
     func recaptureBaseline() {
@@ -253,14 +353,16 @@ final class MouseSenseViewModel: ObservableObject {
         hidController.resetCapturedBaseline()
         _ = hidController.discoverMouseDevices(ignoreCompositeKeyboards: settings.ignoreCompositeKeyboards)
         store.saveBaseline(hidController.exportBaseline())
-        applyCurrentSettings()
+        applyCurrentSettings(force: true)
     }
 
     func handleQuit() {
+        flushSave()
         hotkeyManager.stop()
         appMonitor?.stop()
         deviceMonitor?.stop()
-        scrollTap.stop()
+        eventTap.stop()
+        batteryTimer?.invalidate()
         if settings.restoreOnQuit {
             _ = hidController.restoreSystemDefaults()
         }
@@ -270,10 +372,46 @@ final class MouseSenseViewModel: ObservableObject {
         NSApp.terminate(nil)
     }
 
-    // MARK: - Private Monitors
+    // MARK: - Private: monitors
+
+    private func startSystemMonitors() {
+        let appMon = ActiveAppMonitor { [weak self] bundleID, appName in
+            Task { @MainActor in
+                self?.handleFrontmostAppChanged(bundleID: bundleID, appName: appName)
+            }
+        }
+        appMon.start()
+        appMonitor = appMon
+
+        let devMon = HIDDeviceMonitor { [weak self] in
+            Task { @MainActor in
+                self?.handleTopologyOrWake()
+            }
+        }
+        devMon.start()
+        deviceMonitor = devMon
+
+        eventTap.onPrecisionChanged = { [weak self] active in
+            Task { @MainActor in
+                self?.handlePrecisionChanged(active)
+            }
+        }
+
+        let timer = Timer.scheduledTimer(withTimeInterval: Self.batteryPollInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshBatteries()
+            }
+        }
+        timer.tolerance = 30
+        batteryTimer = timer
+
+        syncHotkeyMonitor()
+        syncEventTap()
+    }
 
     private func handleFrontmostAppChanged(bundleID: String, appName: String) {
         frontmostApp = (bundleID, appName)
+        // Signature check makes this a no-op unless the frontmost app actually has a profile.
         if settings.isEnabled {
             applyCurrentSettings()
         }
@@ -282,8 +420,13 @@ final class MouseSenseViewModel: ObservableObject {
     private func handleTopologyOrWake() {
         refreshDevices()
         if settings.isEnabled {
-            applyCurrentSettings()
+            applyCurrentSettings(force: true)
         }
+    }
+
+    private func handlePrecisionChanged(_ active: Bool) {
+        isPrecisionActive = active
+        applyCurrentSettings()
     }
 
     private func syncHotkeyMonitor() {
@@ -298,12 +441,71 @@ final class MouseSenseViewModel: ObservableObject {
         }
     }
 
-    private func syncScrollTap() {
-        scrollPermissionWarning = nil
-        let ok = scrollTap.configure(settings: settings.scroll, masterEnabled: settings.isEnabled)
-        isAccessibilityTrusted = ScrollEventTap.isAccessibilityTrusted(prompt: false)
-        if !ok && settings.isEnabled && settings.scroll.isEnabled {
-            scrollPermissionWarning = l10n.scrollNeedAccessibility
+    private func syncEventTap() {
+        tapPermissionWarning = nil
+        let ok = eventTap.configure(MouseEventTap.Configuration(settings: settings))
+        isAccessibilityTrusted = MouseEventTap.isAccessibilityTrusted(prompt: false)
+        if !eventTap.isPrecisionActive && isPrecisionActive {
+            handlePrecisionChanged(false)
         }
+        if !ok && settings.needsEventTap {
+            tapPermissionWarning = l10n.scrollNeedAccessibility
+        }
+    }
+
+    // MARK: - Private: helpers
+
+    /// Updates the device list and marks newly connected mice as preferred for device profiles.
+    private func updateDevices(_ newDevices: [MouseDeviceInfo]) {
+        let known = Set(devices.map(\.stableKey))
+        if let newest = newDevices.last(where: { !known.contains($0.stableKey) }) {
+            preferredDeviceKey = newest.stableKey
+        }
+        if newDevices != devices {
+            devices = newDevices
+        }
+    }
+
+    private func checkLowBattery() {
+        for battery in batteries {
+            if battery.percent >= Self.lowBatteryRearmThreshold {
+                lowBatteryAlerted.remove(battery.name)
+            } else if settings.lowBatteryAlert,
+                      battery.percent <= Self.lowBatteryThreshold,
+                      !lowBatteryAlerted.contains(battery.name) {
+                lowBatteryAlerted.insert(battery.name)
+                hudToast.show(message: l10n.lowBatteryMessage(battery.name, percent: battery.percent))
+            }
+        }
+    }
+
+    /// Coalesces rapid slider changes into one HID apply per ~30 ms.
+    private func scheduleApply() {
+        pendingApply?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.applyCurrentSettings()
+            }
+        }
+        pendingApply = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.applyDebounce, execute: item)
+    }
+
+    /// Debounces UserDefaults writes while sliders are being dragged.
+    private func scheduleSave() {
+        pendingSave?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.flushSave()
+            }
+        }
+        pendingSave = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.saveDebounce, execute: item)
+    }
+
+    private func flushSave() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        store.save(settings)
     }
 }

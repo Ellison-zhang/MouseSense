@@ -478,6 +478,77 @@ func verifyLiveHID() {
     expect(readAccel == SensitivityMath.toFixed16_16(4.0), "HIDMouseAcceleration should read back 4.0 fixed-point")
 }
 
+
+func testV12FeaturesModelsAndMath() {
+    // v1.1 JSON (no buttons / precision / device profiles / new scroll keys) must still decode.
+    let v11Json = #"{"sensitivity":1.5,"scroll":{"isEnabled":true,"reverseDirection":true,"speedMultiplier":2}}"#
+    let decoded = try? JSONDecoder().decode(MouseSettings.self, from: Data(v11Json.utf8))
+    expect(decoded != nil, "v1.1 JSON must decode into v1.2 MouseSettings")
+    expect(decoded?.scroll.speedMultiplier == 2.0, "v1.1 scroll multiplier preserved")
+    expect(decoded?.scroll.smoothScrolling == false, "Smooth scrolling defaults off")
+    expect(decoded?.buttons.isEnabled == false, "Button mapping defaults off")
+    expect(decoded?.precision.scale == 0.35, "Precision scale default 0.35")
+    expect(decoded?.deviceProfiles.isEmpty == true, "No device profiles by default")
+    expect(decoded?.showBatteryInMenuBar == true, "Battery display defaults on")
+
+    // Round trip of new fields.
+    var settings = MouseSettings()
+    settings.buttons = ButtonSettings(isEnabled: true, middleAction: .missionControl)
+    settings.precision = PrecisionSettings(isEnabled: true, modifier: .fn, scale: 0.05)
+    settings.deviceProfiles = [DeviceProfile(deviceKey: "76:617:Magic Mouse 2", deviceName: "Magic Mouse 2", sensitivity: 9, disableAcceleration: true, acceleration: 1)]
+    let data = try! JSONEncoder().encode(settings)
+    let back = try! JSONDecoder().decode(MouseSettings.self, from: data)
+    expect(back == settings, "v1.2 settings round trip")
+    expect(back.precision.scale == 0.1, "Precision scale clamps to 0.1")
+    expect(back.deviceProfiles.first?.sensitivity == 5.0, "Device profile sensitivity clamps")
+
+    // Button mapping lookup.
+    let buttons = ButtonSettings(isEnabled: true, middleAction: .none, backAction: .spaceLeft, forwardAction: .browserForward)
+    expect(buttons.action(forButtonNumber: 3) == .spaceLeft, "Back button maps to configured action")
+    expect(buttons.action(forButtonNumber: 2) == .none, "Middle passes through")
+    expect(buttons.action(forButtonNumber: 0) == .none, "Left click never remapped")
+    expect(ButtonSettings(isEnabled: false).action(forButtonNumber: 3) == .none, "Disabled mapping passes through")
+    expect(ButtonSettings(isEnabled: true, middleAction: .none, backAction: .none, forwardAction: .none).needsInterception == false, "All-none mapping needs no tap")
+
+    // Event tap requirement.
+    var tapSettings = MouseSettings()
+    expect(tapSettings.needsEventTap == false, "Defaults need no event tap")
+    tapSettings.precision.isEnabled = true
+    expect(tapSettings.needsEventTap == true, "Precision mode needs the event tap")
+    tapSettings.isEnabled = false
+    expect(tapSettings.needsEventTap == false, "Paused app needs no event tap")
+    expect(ScrollSettings(isEnabled: true, smoothScrolling: true).needsInterception, "Smooth scrolling alone needs interception")
+
+    // Scroll math.
+    expect(ScrollMath.accelerationFactor(streak: 0, strength: 1.0) == 1.0, "No streak, no acceleration")
+    expect(abs(ScrollMath.accelerationFactor(streak: 50, strength: 1.0) - 2.5) < 1e-9, "Streak caps at 10")
+    let step = ScrollMath.smoothStep(remaining: 100, smoothness: 0.6)
+    expect(abs(step.emit - 40) < 1e-9 && abs(step.remaining - 60) < 1e-9, "Smooth step emits (1 - smoothness)")
+    expect(ScrollMath.smoothStep(remaining: 0.3, smoothness: 0.6) == (0.3, 0), "Sub-pixel remainder flushes")
+    expect(ScrollMath.accumulate(remaining: 30, impulse: 10) == 40, "Same direction accumulates")
+    expect(ScrollMath.accumulate(remaining: 30, impulse: -10) == -10, "Reversal cancels glide")
+
+    // Precision scale and device override in the controller.
+    let backend = MockHIDBackend(services: [
+        HIDServiceSnapshot(
+            id: "reg:7", product: "Magic Mouse 2", transport: "Bluetooth", vendorID: 76, productID: 617,
+            primaryUsagePage: 1, primaryUsage: 2, pointerResolutionFixed: 104_595_456
+        )
+    ])
+    let controller = MouseHIDController(backend: backend)
+    let linear = MouseSettings(isEnabled: true, sensitivity: 2.0, disableAcceleration: true)
+    let report = controller.apply(settings: linear, activeAppProfile: nil, sensitivityScale: 0.5)
+    expect(backend.globalAccelFixed == SensitivityMath.toFixed16_16(1.2), "Precision 0.5x of 2.0 linear => 1.2 gain")
+    expect(report.appliedDevices.first?.stableKey == "76:617:Magic Mouse 2", "Stable key from vendor/product/name")
+    let deviceProfile = DeviceProfile(deviceKey: "76:617:Magic Mouse 2", deviceName: "Magic Mouse 2", sensitivity: 3.0, disableAcceleration: true, acceleration: 1)
+    controller.apply(settings: linear, activeAppProfile: deviceProfile)
+    expect(backend.globalAccelFixed == SensitivityMath.toFixed16_16(3.6), "Device profile override applies 3.0x linear")
+
+    expect(BatteryReader.isPointingDevice(name: "Magic Mouse 2"), "Magic Mouse is a pointing device")
+    expect(!BatteryReader.isPointingDevice(name: "Magic Keyboard"), "Keyboards excluded from battery list")
+    print("✅ testV12FeaturesModelsAndMath")
+}
+
 if CommandLine.arguments.contains("--verify-live-hid") {
     print("Running non-destructive live HID verification...")
     verifyLiveHID()
@@ -490,6 +561,7 @@ if CommandLine.arguments.contains("--verify-live-hid") {
     testBackwardCompatibleDecodingAndScrollMath()
     testSettingsStoreRoundTrip()
     testLaunchAgentLifecycle()
+    testV12FeaturesModelsAndMath()
 }
 
 if failures > 0 {

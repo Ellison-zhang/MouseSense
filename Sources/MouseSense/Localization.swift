@@ -101,8 +101,8 @@ struct L10n {
     var scrollSpeedLabel: String { isChinese ? "滚轮速度倍率" : "Scroll Speed" }
     var scrollNeedAccessibility: String {
         isChinese
-            ? "需要开启「辅助功能」权限才能接管滚轮事件"
-            : "Requires Accessibility permission to intercept scroll events"
+            ? "需要开启「辅助功能」权限才能接管滚轮 / 按键事件"
+            : "Requires Accessibility permission to intercept scroll / button events"
     }
     var scrollGrantPermission: String { isChinese ? "授权辅助功能" : "Grant Access" }
     var scrollRecheck: String { isChinese ? "重新检测" : "Recheck" }
@@ -138,5 +138,58 @@ struct L10n {
             ? (isChinese ? "线性" : "Linear")
             : (isChinese ? "加速" : "Curved")
         return String(format: "%@ · %.2f× (%@)", title, preset.sensitivity, mode)
+    }
+
+    // Tab: Buttons & Precision
+    var tabButtons: String { isChinese ? "按键" : "Buttons" }
+    var buttonsTitle: String { isChinese ? "鼠标按键映射" : "Mouse Button Mapping" }
+    var buttonsSubtitle: String {
+        isChinese ? "把中键 / 侧键绑定到浏览器前进后退、调度中心、切换桌面等" : "Bind middle / side buttons to back, forward, Mission Control, Spaces…"
+    }
+    var middleButton: String { isChinese ? "中键" : "Middle" }
+    var backButton: String { isChinese ? "侧键 · 后退键" : "Side · Back" }
+    var forwardButton: String { isChinese ? "侧键 · 前进键" : "Side · Forward" }
+
+    func actionName(_ action: MouseButtonAction) -> String {
+        switch action {
+        case .none: return isChinese ? "保持原样" : "Default"
+        case .browserBack: return isChinese ? "后退 (⌘[)" : "Back (⌘[)"
+        case .browserForward: return isChinese ? "前进 (⌘])" : "Forward (⌘])"
+        case .missionControl: return isChinese ? "调度中心" : "Mission Control"
+        case .appWindows: return isChinese ? "应用窗口" : "App Exposé"
+        case .spaceLeft: return isChinese ? "切到左侧桌面" : "Space Left"
+        case .spaceRight: return isChinese ? "切到右侧桌面" : "Space Right"
+        case .showDesktop: return isChinese ? "显示桌面" : "Show Desktop"
+        }
+    }
+
+    var precisionTitle: String { isChinese ? "按住修饰键临时精准模式" : "Hold-to-Slow Precision Mode" }
+    var precisionSubtitle: String {
+        isChinese ? "按住所选按键时指针临时变慢，松开立即恢复（修图 / 狙击）" : "Pointer slows down while the key is held (photo editing / sniping)"
+    }
+    var precisionModifierLabel: String { isChinese ? "触发按键" : "Modifier" }
+    var precisionScaleLabel: String { isChinese ? "精准倍率" : "Precision Scale" }
+    var precisionActiveBadge: String { isChinese ? "精准模式中" : "Precision active" }
+
+    // Scroll extras
+    var smoothScrollToggle: String { isChinese ? "平滑滚动（惯性缓动）" : "Smooth Scrolling" }
+    var smoothnessLabel: String { isChinese ? "平滑度" : "Smoothness" }
+    var wheelAccelToggle: String { isChinese ? "滚轮加速（快速滚动时滚得更远）" : "Wheel Acceleration" }
+    var wheelAccelStrengthLabel: String { isChinese ? "加速强度" : "Acceleration Strength" }
+
+    // Devices & battery
+    var saveDeviceProfile: String { isChinese ? "保存当前手感为此鼠标配置" : "Save current feel for this mouse" }
+    var updateDeviceProfile: String { isChinese ? "更新此鼠标配置" : "Update mouse profile" }
+    var removeDeviceProfile: String { isChinese ? "删除此鼠标配置" : "Remove mouse profile" }
+    func activeDeviceProfileBanner(_ name: String) -> String {
+        isChinese ? "当前鼠标专属配置生效中：\(name)" : "Active mouse profile: \(name)"
+    }
+    var deviceProfileHint: String {
+        isChinese ? "优先级：应用配置 > 鼠标配置 > 全局设置；多只鼠标时以最近连接的为准" : "Priority: app > mouse > global; latest connected mouse wins"
+    }
+    var showBatteryToggle: String { isChinese ? "在菜单栏显示鼠标电量" : "Show mouse battery in menu bar" }
+    var lowBatteryAlertToggle: String { isChinese ? "低电量（≤15%）提醒" : "Low battery (≤15%) alert" }
+    func lowBatteryMessage(_ name: String, percent: Int) -> String {
+        isChinese ? "🔋 \(name) 电量低：\(percent)%" : "🔋 \(name) battery low: \(percent)%"
     }
 }

@@ -63,6 +63,9 @@ public protocol HIDBackend {
 /// Live IOKit backend backed by `CIOKitHID`.
 public final class IOKitHIDBackend: HIDBackend {
     private let client: MSHIDClientRef?
+    /// Service objects from the last `listServices()` call, keyed by identifier, so per-service
+    /// writes during one apply pass avoid re-enumerating every HID service (previously O(n²)).
+    private var serviceCache: [String: AnyObject] = [:]
 
     public init() {
         self.client = mshid_client_create()
@@ -77,10 +80,15 @@ public final class IOKitHIDBackend: HIDBackend {
             return []
         }
         let services = cfArray as [AnyObject]
-        return services.enumerated().map { index, obj in
+        var cache: [String: AnyObject] = [:]
+        let snapshots = services.enumerated().map { index, obj in
             let serviceRef = Unmanaged.passUnretained(obj).toOpaque()
-            return snapshot(for: serviceRef, fallbackIndex: index)
+            let snap = snapshot(for: serviceRef, fallbackIndex: index)
+            cache[snap.id] = obj
+            return snap
         }
+        serviceCache = cache
+        return snapshots
     }
 
     public func getGlobalMouseAccelerationFixed() -> Int64? {
@@ -154,6 +162,9 @@ public final class IOKitHIDBackend: HIDBackend {
     // MARK: - Helpers
 
     private func withServiceRef<T>(byID targetID: String, body: (MSHIDServiceRef) -> T) -> T? {
+        if let cached = serviceCache[targetID] {
+            return body(UnsafeRawPointer(Unmanaged.passUnretained(cached).toOpaque()))
+        }
         guard let client, let cfArray = mshid_client_copy_services(client) else {
             return nil
         }
@@ -310,14 +321,21 @@ public final class MouseHIDController {
             if deviceBaselines[service.id] == nil {
                 deviceBaselines[service.id] = currentRes
             }
-            return MouseDeviceInfo(
-                id: service.id,
-                name: service.product,
-                transport: service.transport,
-                baselineResolutionFixed: baseline,
-                currentResolutionFixed: currentRes
-            )
+            return Self.deviceInfo(service, baseline: baseline, current: currentRes)
         }
+    }
+
+    /// Builds a `MouseDeviceInfo` for a service with the given baseline and read-back resolution.
+    private static func deviceInfo(_ service: HIDServiceSnapshot, baseline: Int64, current: Int64) -> MouseDeviceInfo {
+        MouseDeviceInfo(
+            id: service.id,
+            name: service.product,
+            transport: service.transport,
+            baselineResolutionFixed: baseline,
+            currentResolutionFixed: current,
+            vendorID: service.vendorID,
+            productID: service.productID
+        )
     }
 
     private static func isExcludedTrackpad(_ service: HIDServiceSnapshot) -> Bool {
@@ -355,7 +373,14 @@ public final class MouseHIDController {
 
     /// Applies the given settings (optionally overridden by an active app profile) to global mouse acceleration and detected mouse devices.
     @discardableResult
-    public func apply(settings: MouseSettings, activeAppProfile: AppProfile? = nil) -> ApplyReport {
+    /// - Parameters:
+    ///   - activeAppProfile: App- or device-specific override (app profiles take priority upstream).
+    ///   - sensitivityScale: Temporary multiplier, e.g. hold-to-slow precision mode.
+    public func apply(
+        settings: MouseSettings,
+        activeAppProfile: (any PointerOverride)? = nil,
+        sensitivityScale: Double = 1.0
+    ) -> ApplyReport {
         var warnings: [String] = []
         let allServices = backend.listServices()
         let mouseServices = allServices.filter {
@@ -375,7 +400,9 @@ public final class MouseHIDController {
             _ = backend.setServicePointerResolution(serviceID: trackedID, value: baseline)
         }
 
-        let effectiveSensitivity = activeAppProfile?.sensitivity ?? settings.sensitivity
+        let effectiveSensitivity = SensitivityMath.clampSensitivity(
+            (activeAppProfile?.sensitivity ?? settings.sensitivity) * sensitivityScale
+        )
         let effectiveDisableAccel = activeAppProfile?.disableAcceleration ?? settings.disableAcceleration
         let effectiveAccelSetting = activeAppProfile?.acceleration ?? settings.acceleration
 
@@ -397,15 +424,7 @@ public final class MouseHIDController {
                 guard let baseline = deviceBaselines[service.id] ?? service.pointerResolutionFixed else { continue }
                 _ = backend.setServicePointerResolution(serviceID: service.id, value: baseline)
                 let readback = backend.getServicePointerResolution(serviceID: service.id) ?? baseline
-                appliedDevices.append(
-                    MouseDeviceInfo(
-                        id: service.id,
-                        name: service.product,
-                        transport: service.transport,
-                        baselineResolutionFixed: baseline,
-                        currentResolutionFixed: readback
-                    )
-                )
+                appliedDevices.append(Self.deviceInfo(service, baseline: baseline, current: readback))
             }
             return ApplyReport(
                 appliedDevices: appliedDevices,
@@ -442,15 +461,7 @@ public final class MouseHIDController {
                 guard let baseline = deviceBaselines[service.id] ?? service.pointerResolutionFixed else { continue }
                 _ = backend.setServicePointerResolution(serviceID: service.id, value: baseline)
                 let readback = backend.getServicePointerResolution(serviceID: service.id) ?? baseline
-                appliedDevices.append(
-                    MouseDeviceInfo(
-                        id: service.id,
-                        name: service.product,
-                        transport: service.transport,
-                        baselineResolutionFixed: baseline,
-                        currentResolutionFixed: readback
-                    )
-                )
+                appliedDevices.append(Self.deviceInfo(service, baseline: baseline, current: readback))
             }
         } else {
             // Curved Mode: try HIDPointerResolution first; fall back to HIDMouseAcceleration if any device locks resolution
@@ -474,30 +485,14 @@ public final class MouseHIDController {
                 for item in provisionalDevices {
                     _ = backend.setServicePointerResolution(serviceID: item.service.id, value: item.baseline)
                     let readback = backend.getServicePointerResolution(serviceID: item.service.id) ?? item.baseline
-                    appliedDevices.append(
-                        MouseDeviceInfo(
-                            id: item.service.id,
-                            name: item.service.product,
-                            transport: item.service.transport,
-                            baselineResolutionFixed: item.baseline,
-                            currentResolutionFixed: readback
-                        )
-                    )
+                    appliedDevices.append(Self.deviceInfo(item.service, baseline: item.baseline, current: readback))
                 }
                 let clampedAccel = SensitivityMath.clampAcceleration(effectiveAccelSetting)
                 let clampedSens = SensitivityMath.clampSensitivity(effectiveSensitivity)
                 targetAccel = min(max(clampedAccel * clampedSens, 0.0), SensitivityMath.maxLinearAcceleration)
             } else {
                 for item in provisionalDevices {
-                    appliedDevices.append(
-                        MouseDeviceInfo(
-                            id: item.service.id,
-                            name: item.service.product,
-                            transport: item.service.transport,
-                            baselineResolutionFixed: item.baseline,
-                            currentResolutionFixed: item.readback
-                        )
-                    )
+                    appliedDevices.append(Self.deviceInfo(item.service, baseline: item.baseline, current: item.readback))
                 }
                 targetAccel = SensitivityMath.clampAcceleration(effectiveAccelSetting)
             }
