@@ -64,22 +64,84 @@ public struct DeviceProfile: Codable, Identifiable, Equatable, Sendable, Pointer
     }
 }
 
+/// Modifier key held while scrolling to alter scroll behavior (horizontal, dash, or block smooth).
+public enum ScrollModifierKey: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case shift
+    case option
+    case control
+    case command
+    case fn
+
+    public var id: String { rawValue }
+
+    public var symbol: String {
+        switch self {
+        case .none: return "—"
+        case .shift: return "⇧"
+        case .option: return "⌥"
+        case .control: return "⌃"
+        case .command: return "⌘"
+        case .fn: return "fn"
+        }
+    }
+}
+
+/// Per-application scroll override mode.
+public enum ScrollExceptionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case bypassAll
+    case disableSmooth
+    case disableReverse
+
+    public var id: String { rawValue }
+}
+
+/// Per-application scroll exception rule.
+public struct ScrollAppException: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { bundleID }
+    public let bundleID: String
+    public var appName: String
+    public var mode: ScrollExceptionMode
+
+    public init(bundleID: String, appName: String, mode: ScrollExceptionMode = .disableSmooth) {
+        self.bundleID = bundleID
+        self.appName = appName
+        self.mode = mode
+    }
+}
+
 /// Optional scroll wheel enhancement settings (requires Accessibility permission when enabled).
 public struct ScrollSettings: Codable, Equatable, Sendable {
     public static let speedRange: ClosedRange<Double> = 0.5...5.0
     public static let smoothnessRange: ClosedRange<Double> = 0.2...0.9
+    public static let stepSizeRange: ClosedRange<Double> = 15.0...80.0
+    public static let durationRange: ClosedRange<Double> = 0.12...0.60
     public static let accelerationStrengthRange: ClosedRange<Double> = 0.2...3.0
+    public static let dashMultiplierRange: ClosedRange<Double> = 1.5...6.0
 
     public var isEnabled: Bool
     public var reverseDirection: Bool
     public var speedMultiplier: Double
     /// Converts discrete wheel notches into eased pixel scrolling.
     public var smoothScrolling: Bool
-    /// Fraction of remaining distance kept per animation frame (higher = longer glide).
+    /// Legacy decay factor retained for backward-compatible JSON migration.
     public var smoothness: Double
+    /// Base pixel distance per wheel notch when smooth scrolling is active.
+    public var stepSize: Double
+    /// Approximate glide duration (seconds) for frame-rate-independent smoothing.
+    public var duration: Double
     /// Enlarges scroll distance when the wheel is spun quickly.
     public var wheelAcceleration: Bool
     public var accelerationStrength: Double
+    /// Modifier key that turns vertical wheel notches into horizontal scrolling.
+    public var horizontalModifier: ScrollModifierKey
+    /// Modifier key that boosts scroll speed temporarily.
+    public var dashModifier: ScrollModifierKey
+    public var dashMultiplier: Double
+    /// Modifier key that temporarily suspends smooth scrolling for precision steps.
+    public var blockSmoothModifier: ScrollModifierKey
+    /// Per-application scroll exceptions.
+    public var appExceptions: [ScrollAppException]
 
     public init(
         isEnabled: Bool = false,
@@ -87,34 +149,80 @@ public struct ScrollSettings: Codable, Equatable, Sendable {
         speedMultiplier: Double = 1.0,
         smoothScrolling: Bool = false,
         smoothness: Double = 0.6,
+        stepSize: Double = 35.0,
+        duration: Double = 0.30,
         wheelAcceleration: Bool = false,
-        accelerationStrength: Double = 1.0
+        accelerationStrength: Double = 1.0,
+        horizontalModifier: ScrollModifierKey = .shift,
+        dashModifier: ScrollModifierKey = .none,
+        dashMultiplier: Double = 3.0,
+        blockSmoothModifier: ScrollModifierKey = .none,
+        appExceptions: [ScrollAppException] = []
     ) {
         self.isEnabled = isEnabled
         self.reverseDirection = reverseDirection
         self.speedMultiplier = ScrollMath.clampMultiplier(speedMultiplier)
         self.smoothScrolling = smoothScrolling
         self.smoothness = ScrollMath.clamp(smoothness, to: Self.smoothnessRange)
+        self.stepSize = ScrollMath.clamp(stepSize, to: Self.stepSizeRange)
+        self.duration = ScrollMath.clamp(duration, to: Self.durationRange)
         self.wheelAcceleration = wheelAcceleration
         self.accelerationStrength = ScrollMath.clamp(accelerationStrength, to: Self.accelerationStrengthRange)
+        self.horizontalModifier = horizontalModifier
+        self.dashModifier = dashModifier
+        self.dashMultiplier = ScrollMath.clamp(dashMultiplier, to: Self.dashMultiplierRange)
+        self.blockSmoothModifier = blockSmoothModifier
+        self.appExceptions = appExceptions
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSmoothness = try c.decodeIfPresent(Double.self, forKey: .smoothness)
+        let decodedDuration = try c.decodeIfPresent(Double.self, forKey: .duration)
+        let resolvedDuration: Double
+        if let decodedDuration {
+            resolvedDuration = decodedDuration
+        } else if let decodedSmoothness {
+            let clamped = ScrollMath.clamp(decodedSmoothness, to: Self.smoothnessRange)
+            resolvedDuration = 0.15 + (clamped - 0.2) / 0.7 * 0.35
+        } else {
+            resolvedDuration = 0.30
+        }
+
         self.init(
             isEnabled: try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false,
             reverseDirection: try c.decodeIfPresent(Bool.self, forKey: .reverseDirection) ?? false,
             speedMultiplier: try c.decodeIfPresent(Double.self, forKey: .speedMultiplier) ?? 1.0,
             smoothScrolling: try c.decodeIfPresent(Bool.self, forKey: .smoothScrolling) ?? false,
-            smoothness: try c.decodeIfPresent(Double.self, forKey: .smoothness) ?? 0.6,
+            smoothness: decodedSmoothness ?? 0.6,
+            stepSize: try c.decodeIfPresent(Double.self, forKey: .stepSize) ?? 35.0,
+            duration: resolvedDuration,
             wheelAcceleration: try c.decodeIfPresent(Bool.self, forKey: .wheelAcceleration) ?? false,
-            accelerationStrength: try c.decodeIfPresent(Double.self, forKey: .accelerationStrength) ?? 1.0
+            accelerationStrength: try c.decodeIfPresent(Double.self, forKey: .accelerationStrength) ?? 1.0,
+            horizontalModifier: try c.decodeIfPresent(ScrollModifierKey.self, forKey: .horizontalModifier) ?? .shift,
+            dashModifier: try c.decodeIfPresent(ScrollModifierKey.self, forKey: .dashModifier) ?? .none,
+            dashMultiplier: try c.decodeIfPresent(Double.self, forKey: .dashMultiplier) ?? 3.0,
+            blockSmoothModifier: try c.decodeIfPresent(ScrollModifierKey.self, forKey: .blockSmoothModifier) ?? .none,
+            appExceptions: try c.decodeIfPresent([ScrollAppException].self, forKey: .appExceptions) ?? []
         )
     }
 
     /// Whether any option actually requires intercepting scroll events.
     public var needsInterception: Bool {
-        isEnabled && (reverseDirection || abs(speedMultiplier - 1.0) > 0.01 || smoothScrolling || wheelAcceleration)
+        isEnabled && (
+            reverseDirection
+                || abs(speedMultiplier - 1.0) > 0.01
+                || smoothScrolling
+                || wheelAcceleration
+                || horizontalModifier != .none
+                || dashModifier != .none
+        )
+    }
+
+    /// Looks up the scroll exception matching a frontmost app bundle identifier.
+    public func exception(forBundleID bundleID: String?) -> ScrollAppException? {
+        guard let bundleID else { return nil }
+        return appExceptions.first { $0.bundleID == bundleID }
     }
 }
 
@@ -246,6 +354,58 @@ public struct SystemBaseline: Codable, Equatable, Sendable {
     }
 }
 
+/// Magic Mouse multi-touch enhancement settings (3-finger middle click & swipes).
+public struct MagicMouseSettings: Codable, Equatable, Sendable {
+    public var isEnabled: Bool
+    /// Three-finger tap on Magic Mouse triggers a middle click.
+    public var threeFingerTap: Bool
+    /// Physical click while three fingers rest on Magic Mouse acts as middle click / drag.
+    public var threeFingerClick: Bool
+    public var swipeUpAction: MouseButtonAction
+    public var swipeLeftAction: MouseButtonAction
+    public var swipeRightAction: MouseButtonAction
+
+    public init(
+        isEnabled: Bool = false,
+        threeFingerTap: Bool = true,
+        threeFingerClick: Bool = true,
+        swipeUpAction: MouseButtonAction = .none,
+        swipeLeftAction: MouseButtonAction = .none,
+        swipeRightAction: MouseButtonAction = .none
+    ) {
+        self.isEnabled = isEnabled
+        self.threeFingerTap = threeFingerTap
+        self.threeFingerClick = threeFingerClick
+        self.swipeUpAction = swipeUpAction
+        self.swipeLeftAction = swipeLeftAction
+        self.swipeRightAction = swipeRightAction
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            isEnabled: try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false,
+            threeFingerTap: try c.decodeIfPresent(Bool.self, forKey: .threeFingerTap) ?? true,
+            threeFingerClick: try c.decodeIfPresent(Bool.self, forKey: .threeFingerClick) ?? true,
+            swipeUpAction: try c.decodeIfPresent(MouseButtonAction.self, forKey: .swipeUpAction) ?? .none,
+            swipeLeftAction: try c.decodeIfPresent(MouseButtonAction.self, forKey: .swipeLeftAction) ?? .none,
+            swipeRightAction: try c.decodeIfPresent(MouseButtonAction.self, forKey: .swipeRightAction) ?? .none
+        )
+    }
+
+    public var hasSwipeAction: Bool {
+        swipeUpAction != .none || swipeLeftAction != .none || swipeRightAction != .none
+    }
+
+    public var needsTouchMonitor: Bool {
+        isEnabled && (threeFingerTap || threeFingerClick || hasSwipeAction)
+    }
+
+    public var needsEventTap: Bool {
+        isEnabled && threeFingerClick
+    }
+}
+
 /// Persisted user configuration for mouse sensitivity, acceleration, profiles, and scroll.
 public struct MouseSettings: Codable, Equatable, Sendable {
     public static let sensitivityRange: ClosedRange<Double> = 0.10...5.0
@@ -263,6 +423,7 @@ public struct MouseSettings: Codable, Equatable, Sendable {
     public var scroll: ScrollSettings
     public var buttons: ButtonSettings
     public var precision: PrecisionSettings
+    public var magicMouse: MagicMouseSettings
     public var deviceProfiles: [DeviceProfile]
     public var showBatteryInMenuBar: Bool
     public var lowBatteryAlert: Bool
@@ -280,6 +441,7 @@ public struct MouseSettings: Codable, Equatable, Sendable {
         scroll: ScrollSettings = ScrollSettings(),
         buttons: ButtonSettings = ButtonSettings(),
         precision: PrecisionSettings = PrecisionSettings(),
+        magicMouse: MagicMouseSettings = MagicMouseSettings(),
         deviceProfiles: [DeviceProfile] = [],
         showBatteryInMenuBar: Bool = true,
         lowBatteryAlert: Bool = true
@@ -296,6 +458,7 @@ public struct MouseSettings: Codable, Equatable, Sendable {
         self.scroll = scroll
         self.buttons = buttons
         self.precision = precision
+        self.magicMouse = magicMouse
         self.deviceProfiles = deviceProfiles
         self.showBatteryInMenuBar = showBatteryInMenuBar
         self.lowBatteryAlert = lowBatteryAlert
@@ -317,6 +480,7 @@ public struct MouseSettings: Codable, Equatable, Sendable {
         self.scroll = try container.decodeIfPresent(ScrollSettings.self, forKey: .scroll) ?? ScrollSettings()
         self.buttons = try container.decodeIfPresent(ButtonSettings.self, forKey: .buttons) ?? ButtonSettings()
         self.precision = try container.decodeIfPresent(PrecisionSettings.self, forKey: .precision) ?? PrecisionSettings()
+        self.magicMouse = try container.decodeIfPresent(MagicMouseSettings.self, forKey: .magicMouse) ?? MagicMouseSettings()
         self.deviceProfiles = try container.decodeIfPresent([DeviceProfile].self, forKey: .deviceProfiles) ?? []
         self.showBatteryInMenuBar = try container.decodeIfPresent(Bool.self, forKey: .showBatteryInMenuBar) ?? true
         self.lowBatteryAlert = try container.decodeIfPresent(Bool.self, forKey: .lowBatteryAlert) ?? true
@@ -324,7 +488,7 @@ public struct MouseSettings: Codable, Equatable, Sendable {
 
     /// Whether any feature needs the CGEventTap (and therefore Accessibility permission).
     public var needsEventTap: Bool {
-        isEnabled && (scroll.needsInterception || buttons.needsInterception || precision.isEnabled)
+        isEnabled && (scroll.needsInterception || buttons.needsInterception || precision.isEnabled || magicMouse.needsEventTap)
     }
 }
 
@@ -479,6 +643,19 @@ public enum SensitivityMath {
     }
 }
 
+/// Resolved scroll deltas in line units after direction reversal, multiplier, dash, and axis conversion.
+public struct ResolvedScrollDelta: Equatable, Sendable {
+    public let dx: Double
+    public let dy: Double
+    public let convertedHorizontal: Bool
+
+    public init(dx: Double, dy: Double, convertedHorizontal: Bool) {
+        self.dx = dx
+        self.dy = dy
+        self.convertedHorizontal = convertedHorizontal
+    }
+}
+
 /// Pure scroll delta math helper.
 public enum ScrollMath {
     public static func clampMultiplier(_ value: Double) -> Double {
@@ -501,13 +678,53 @@ public enum ScrollMath {
         return 1.0 + clamp(strength, to: ScrollSettings.accelerationStrengthRange) * cappedStreak * 0.15
     }
 
-    /// One easing frame of smooth scrolling: returns the distance to emit now and what remains.
-    /// Remaining distance below half a pixel is flushed entirely so the animation terminates.
+    /// Legacy fixed-step easing retained for compatibility.
     public static func smoothStep(remaining: Double, smoothness: Double) -> (emit: Double, remaining: Double) {
         guard abs(remaining) >= 0.5 else { return (remaining, 0) }
         let keep = clamp(smoothness, to: ScrollSettings.smoothnessRange)
         let emit = remaining * (1.0 - keep)
         return (emit, remaining - emit)
+    }
+
+    /// Frame-rate-independent exponential easing step based on elapsed frame time `dt` and `duration`.
+    public static func smoothStep(remaining: Double, dt: Double, duration: Double) -> (emit: Double, remaining: Double) {
+        guard abs(remaining) >= 0.4 else { return (remaining, 0) }
+        let clampedDuration = clamp(duration, to: ScrollSettings.durationRange)
+        let clampedDt = clamp(dt, to: (1.0 / 480.0)...0.1)
+        let alpha = 1.0 - exp(-5.0 * clampedDt / clampedDuration)
+        let emit = remaining * alpha
+        return (emit, remaining - emit)
+    }
+
+    /// Resolves vertical/horizontal scroll deltas with optional reversal, wheel acceleration, dash boost, and horizontal axis toggle.
+    public static func resolveScroll(
+        lineX: Double,
+        lineY: Double,
+        reverse: Bool,
+        speedMultiplier: Double,
+        wheelAccelFactor: Double,
+        dashActive: Bool,
+        dashMultiplier: Double,
+        horizontalActive: Bool
+    ) -> ResolvedScrollDelta {
+        let dashBoost = dashActive ? clamp(dashMultiplier, to: ScrollSettings.dashMultiplierRange) : 1.0
+        let totalMultiplier = clampMultiplier(speedMultiplier) * max(wheelAccelFactor, 1.0) * dashBoost
+        let sign = reverse ? -1.0 : 1.0
+
+        if horizontalActive {
+            let source = (lineY != 0 && lineX == 0) ? lineY : lineX
+            return ResolvedScrollDelta(
+                dx: source * sign * totalMultiplier,
+                dy: 0,
+                convertedHorizontal: true
+            )
+        }
+
+        return ResolvedScrollDelta(
+            dx: lineX * totalMultiplier,
+            dy: lineY * sign * totalMultiplier,
+            convertedHorizontal: false
+        )
     }
 
     /// Adds a new wheel impulse to the pending distance; reversing direction cancels leftover glide.

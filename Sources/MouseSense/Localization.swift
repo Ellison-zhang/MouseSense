@@ -174,8 +174,100 @@ struct L10n {
     // Scroll extras
     var smoothScrollToggle: String { isChinese ? "平滑滚动（惯性缓动）" : "Smooth Scrolling" }
     var smoothnessLabel: String { isChinese ? "平滑度" : "Smoothness" }
+    var scrollStepSizeLabel: String { isChinese ? "单格步长" : "Step Size" }
+    var scrollDurationLabel: String { isChinese ? "缓动时长" : "Duration" }
     var wheelAccelToggle: String { isChinese ? "滚轮加速（快速滚动时滚得更远）" : "Wheel Acceleration" }
     var wheelAccelStrengthLabel: String { isChinese ? "加速强度" : "Acceleration Strength" }
+
+    var scrollHotkeysSection: String { isChinese ? "滚动修饰热键" : "Scroll Modifier Keys" }
+    var scrollHorizontalKeyLabel: String { isChinese ? "按住转水平滚动" : "Horizontal Scroll" }
+    var scrollDashKeyLabel: String { isChinese ? "按住急行加速" : "Dash Boost" }
+    var scrollDashMultiplierLabel: String { isChinese ? "急行倍率" : "Dash Multiplier" }
+    var scrollBlockSmoothKeyLabel: String { isChinese ? "按住临时禁平滑" : "Block Smooth" }
+    var scrollKeyOff: String { isChinese ? "关闭" : "Off" }
+
+    func scrollModifierName(_ key: ScrollModifierKey) -> String {
+        switch key {
+        case .none: return scrollKeyOff
+        case .shift: return "⇧ Shift"
+        case .option: return "⌥ Option"
+        case .control: return "⌃ Control"
+        case .command: return "⌘ Command"
+        case .fn: return "fn"
+        }
+    }
+
+    func scrollHotkeysSummary(_ scroll: ScrollSettings) -> String {
+        var parts: [String] = []
+        if scroll.horizontalModifier != .none {
+            parts.append("\(scroll.horizontalModifier.symbol)\(isChinese ? "水平" : "Horiz")")
+        }
+        if scroll.dashModifier != .none {
+            parts.append("\(scroll.dashModifier.symbol)\(isChinese ? "加速" : "Dash")")
+        }
+        if scroll.blockSmoothModifier != .none {
+            parts.append("\(scroll.blockSmoothModifier.symbol)\(isChinese ? "直出" : "Raw")")
+        }
+        if parts.isEmpty {
+            return isChinese ? "未设置" : "None"
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var scrollExceptionsSection: String { isChinese ? "应用滚轮例外" : "App Scroll Exceptions" }
+    var scrollExceptionsSubtitle: String {
+        isChinese
+            ? "为 Figma / 游戏 / 远程桌面等单独关闭平滑滚动、反转或完全忽略"
+            : "Override smooth scroll, reverse direction, or bypass entirely per app"
+    }
+    var addCurrentAppException: String { isChinese ? "添加当前应用" : "Add Current App" }
+    var noScrollExceptions: String { isChinese ? "暂无应用例外" : "No app exceptions yet" }
+
+    func scrollExceptionModeName(_ mode: ScrollExceptionMode) -> String {
+        switch mode {
+        case .bypassAll: return isChinese ? "完全忽略" : "Bypass All"
+        case .disableSmooth: return isChinese ? "仅禁平滑" : "No Smooth"
+        case .disableReverse: return isChinese ? "仅禁反转" : "No Reverse"
+        }
+    }
+
+    // Magic Mouse multi-touch
+    var magicMouseTitle: String { isChinese ? "Magic Mouse 多指中键" : "Magic Mouse Multi-Touch" }
+    var magicMouseSubtitle: String {
+        isChinese
+            ? "为 Magic Mouse 补齐三指中键（轻点/点击拖拽）与三指轻扫手势"
+            : "Adds 3-finger middle click (tap or click-drag) and 3-finger swipes"
+    }
+    var magicMouseConnectedBadge: String { isChinese ? "已检测到 Magic Mouse 触控表面" : "Magic Mouse touch surface ready" }
+    var magicMouseNotDetected: String { isChinese ? "未检测到外接 Magic Mouse（仅连接后生效）" : "No Magic Mouse detected (activates on connect)" }
+    var magicMouseThreeFingerTap: String { isChinese ? "三指轻点 → 中键点击" : "3-Finger Tap → Middle Click" }
+    var magicMouseThreeFingerClick: String { isChinese ? "三指按压 → 中键点击 / 拖拽" : "3-Finger Click → Middle Click / Drag" }
+    var magicMouseSwipesSection: String { isChinese ? "三指轻扫手势" : "3-Finger Swipes" }
+    var magicMouseSwipeUp: String { isChinese ? "三指上扫" : "Swipe Up" }
+    var magicMouseSwipeLeft: String { isChinese ? "三指左扫" : "Swipe Left" }
+    var magicMouseSwipeRight: String { isChinese ? "三指右扫" : "Swipe Right" }
+
+    func magicMouseSwipesSummary(_ mm: MagicMouseSettings) -> String {
+        let activeCount = [mm.swipeUpAction, mm.swipeLeftAction, mm.swipeRightAction].filter { $0 != .none }.count
+        if activeCount == 0 {
+            return isChinese ? "未设置" : "None"
+        }
+        return isChinese ? "已设 \(activeCount) 项" : "\(activeCount) active"
+    }
+
+    func magicMouseLiveFingers(_ count: Int) -> String {
+        isChinese ? "当前 \(count) 指" : "\(count) finger(s)"
+    }
+
+    func magicMouseGestureName(_ gesture: MagicMouseGestureEvent) -> String {
+        switch gesture {
+        case .threeFingerTap: return isChinese ? "三指轻点" : "3-Finger Tap"
+        case .swipeUp: return isChinese ? "三指上扫" : "Swipe Up"
+        case .swipeDown: return isChinese ? "三指下扫" : "Swipe Down"
+        case .swipeLeft: return isChinese ? "三指左扫" : "Swipe Left"
+        case .swipeRight: return isChinese ? "三指右扫" : "Swipe Right"
+        }
+    }
 
     // Devices & battery
     var saveDeviceProfile: String { isChinese ? "保存当前手感为此鼠标配置" : "Save current feel for this mouse" }
@@ -192,4 +284,21 @@ struct L10n {
     func lowBatteryMessage(_ name: String, percent: Int) -> String {
         isChinese ? "🔋 \(name) 电量低：\(percent)%" : "🔋 \(name) battery low: \(percent)%"
     }
+
+    // Real-Time Diagnostics
+    var openDiagnostics: String { isChinese ? "实时诊断工具" : "Live Diagnostics" }
+    var menuDiagnostics: String { isChinese ? "实时诊断工具..." : "Live Diagnostics..." }
+    var diagTitle: String { isChinese ? "MouseSense 实时诊断" : "MouseSense Diagnostics" }
+    var diagAlwaysOnTop: String { isChinese ? "置顶" : "Pin" }
+    var diagReset: String { isChinese ? "重置" : "Reset" }
+    var diagPollingTitle: String { isChinese ? "鼠标回报率 (Polling Rate)" : "Mouse Polling Rate" }
+    var diagPeakLabel: String { isChinese ? "峰值" : "Peak" }
+    var diagIntervalLabel: String { isChinese ? "间隔" : "Interval" }
+    var diagSpeedLabel: String { isChinese ? "速率" : "Speed" }
+    var diagMoveHint: String { isChinese ? "在屏幕任意位置连续晃动鼠标以测量回报率" : "Move mouse continuously anywhere to measure Hz" }
+    var diagScrollTitle: String { isChinese ? "滚轮波形 (原始 vs 平滑)" : "Scroll Waveform (Raw vs Smooth)" }
+    var diagRawLegend: String { isChinese ? "原始输入" : "Raw" }
+    var diagSmoothLegend: String { isChinese ? "平滑输出" : "Smooth" }
+    var diagTouchTitle: String { isChinese ? "Magic Mouse 触控表面" : "Magic Mouse Touch Surface" }
+    var diagNoTouch: String { isChinese ? "未检测到 Magic Mouse 触控设备" : "No Magic Mouse touch device detected" }
 }

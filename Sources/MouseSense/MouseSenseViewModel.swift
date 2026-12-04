@@ -32,6 +32,11 @@ final class MouseSenseViewModel: ObservableObject {
     private static let lowBatteryRearmThreshold = 25
 
     @Published var selectedTab: PopoverTab = .pointer
+    @Published var showScrollHotkeys: Bool = false
+    @Published var showScrollExceptions: Bool = false
+    @Published var showMagicMouseSwipes: Bool = false
+    @Published var appsScrollContentHeight: CGFloat = 0
+    @Published var buttonsTabContentHeight: CGFloat = 0
     @Published var settings: MouseSettings {
         didSet {
             guard !isBootstrapping else { return }
@@ -39,7 +44,11 @@ final class MouseSenseViewModel: ObservableObject {
             if oldValue.globalHotkeyEnabled != settings.globalHotkeyEnabled {
                 syncHotkeyMonitor()
             }
-            if MouseEventTap.Configuration(settings: oldValue) != MouseEventTap.Configuration(settings: settings) {
+            if oldValue.isEnabled != settings.isEnabled || oldValue.magicMouse != settings.magicMouse {
+                syncMagicMouseMonitor()
+            }
+            if MouseEventTap.Configuration(settings: oldValue, activeAppBundleID: frontmostApp?.bundleID)
+                != MouseEventTap.Configuration(settings: settings, activeAppBundleID: frontmostApp?.bundleID) {
                 syncEventTap()
             }
             scheduleApply()
@@ -53,6 +62,9 @@ final class MouseSenseViewModel: ObservableObject {
     @Published private(set) var frontmostApp: (bundleID: String, appName: String)?
     @Published private(set) var isAccessibilityTrusted: Bool = false
     @Published private(set) var isPrecisionActive: Bool = false
+    @Published private(set) var magicMouseTouchDeviceCount: Int = 0
+    @Published private(set) var liveMagicMouseFingers: Int = 0
+    @Published private(set) var lastMagicMouseGestureLabel: String?
     @Published var launchAgentError: String?
     @Published var tapPermissionWarning: String?
 
@@ -61,6 +73,7 @@ final class MouseSenseViewModel: ObservableObject {
     private let launchAgentManager: LaunchAgentManager
     private let hotkeyManager: GlobalHotkeyManager
     private let eventTap: MouseEventTap
+    private let magicMouseMonitor: MagicMouseTouchMonitor
     private let hudToast: HUDToastController
     private var deviceMonitor: HIDDeviceMonitor?
     private var appMonitor: ActiveAppMonitor?
@@ -69,6 +82,7 @@ final class MouseSenseViewModel: ObservableObject {
     private var lastAppliedSignature: ApplySignature?
     private var pendingApply: DispatchWorkItem?
     private var pendingSave: DispatchWorkItem?
+    private var pendingGestureBadgeClear: DispatchWorkItem?
     /// Most recently connected mouse; its device profile wins when several profiled mice are present.
     private var preferredDeviceKey: String?
     private var lowBatteryAlerted: Set<String> = []
@@ -83,6 +97,7 @@ final class MouseSenseViewModel: ObservableObject {
         self.launchAgentManager = launchAgentManager
         self.hotkeyManager = GlobalHotkeyManager()
         self.eventTap = MouseEventTap()
+        self.magicMouseMonitor = MagicMouseTouchMonitor()
         self.hudToast = HUDToastController()
 
         let persistedBaseline = store.loadBaseline()
@@ -188,6 +203,7 @@ final class MouseSenseViewModel: ObservableObject {
     func refreshDevices() {
         updateDevices(hidController.discoverMouseDevices(ignoreCompositeKeyboards: settings.ignoreCompositeKeyboards))
         store.saveBaseline(hidController.exportBaseline())
+        magicMouseTouchDeviceCount = MagicMouseTouchMonitor.connectedMagicMouseCount
         refreshBatteries()
     }
 
@@ -269,6 +285,38 @@ final class MouseSenseViewModel: ObservableObject {
         settings = updated
     }
 
+    // MARK: - Per-App Scroll Exceptions
+
+    var activeScrollException: ScrollAppException? {
+        guard settings.scroll.isEnabled else { return nil }
+        return settings.scroll.exception(forBundleID: frontmostApp?.bundleID)
+    }
+
+    func addScrollExceptionForCurrentApp(mode: ScrollExceptionMode = .disableSmooth) {
+        guard let current = frontmostApp ?? ActiveAppMonitor.currentFrontmostApp() else { return }
+        var updated = settings
+        let entry = ScrollAppException(bundleID: current.bundleID, appName: current.appName, mode: mode)
+        if let idx = updated.scroll.appExceptions.firstIndex(where: { $0.bundleID == current.bundleID }) {
+            updated.scroll.appExceptions[idx] = entry
+        } else {
+            updated.scroll.appExceptions.append(entry)
+        }
+        settings = updated
+    }
+
+    func updateScrollExceptionMode(bundleID: String, mode: ScrollExceptionMode) {
+        var updated = settings
+        guard let idx = updated.scroll.appExceptions.firstIndex(where: { $0.bundleID == bundleID }) else { return }
+        updated.scroll.appExceptions[idx].mode = mode
+        settings = updated
+    }
+
+    func removeScrollException(bundleID: String) {
+        var updated = settings
+        updated.scroll.appExceptions.removeAll { $0.bundleID == bundleID }
+        settings = updated
+    }
+
     // MARK: - Per-Device Profiles
 
     func deviceProfile(for device: MouseDeviceInfo) -> DeviceProfile? {
@@ -301,6 +349,7 @@ final class MouseSenseViewModel: ObservableObject {
 
     func refreshAccessibilityStatus() {
         isAccessibilityTrusted = MouseEventTap.isAccessibilityTrusted(prompt: false)
+        syncMagicMouseMonitor(forceRestart: true)
         syncEventTap()
     }
 
@@ -338,8 +387,10 @@ final class MouseSenseViewModel: ObservableObject {
         settings.scroll.isEnabled = false
         settings.buttons.isEnabled = false
         settings.precision.isEnabled = false
+        settings.magicMouse.isEnabled = false
         isBootstrapping = false
         flushSave()
+        syncMagicMouseMonitor()
         syncEventTap()
         lastReport = report
         lastAppliedSignature = nil
@@ -361,6 +412,7 @@ final class MouseSenseViewModel: ObservableObject {
         hotkeyManager.stop()
         appMonitor?.stop()
         deviceMonitor?.stop()
+        magicMouseMonitor.stop()
         eventTap.stop()
         batteryTimer?.invalidate()
         if settings.restoreOnQuit {
@@ -396,6 +448,22 @@ final class MouseSenseViewModel: ObservableObject {
                 self?.handlePrecisionChanged(active)
             }
         }
+        eventTap.activeMagicMouseFingerCountProvider = { [weak self] in
+            self?.magicMouseMonitor.activeFingerCount ?? 0
+        }
+        eventTap.onMagicMousePhysicalClick = { [weak self] in
+            self?.magicMouseMonitor.markPhysicalClick()
+        }
+        magicMouseMonitor.onGesture = { [weak self] gesture in
+            Task { @MainActor in
+                self?.handleMagicMouseGesture(gesture)
+            }
+        }
+        magicMouseMonitor.onFingerCountChanged = { [weak self] count in
+            Task { @MainActor in
+                self?.liveMagicMouseFingers = count
+            }
+        }
 
         let timer = Timer.scheduledTimer(withTimeInterval: Self.batteryPollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -406,6 +474,7 @@ final class MouseSenseViewModel: ObservableObject {
         batteryTimer = timer
 
         syncHotkeyMonitor()
+        syncMagicMouseMonitor()
         syncEventTap()
     }
 
@@ -415,10 +484,14 @@ final class MouseSenseViewModel: ObservableObject {
         if settings.isEnabled {
             applyCurrentSettings()
         }
+        if eventTap.isRunning || (settings.scroll.isEnabled && !settings.scroll.appExceptions.isEmpty) {
+            syncEventTap()
+        }
     }
 
     private func handleTopologyOrWake() {
         refreshDevices()
+        syncMagicMouseMonitor(forceRestart: true)
         if settings.isEnabled {
             applyCurrentSettings(force: true)
         }
@@ -427,6 +500,69 @@ final class MouseSenseViewModel: ObservableObject {
     private func handlePrecisionChanged(_ active: Bool) {
         isPrecisionActive = active
         applyCurrentSettings()
+    }
+
+    private func handleMagicMouseGesture(_ gesture: MagicMouseGestureEvent) {
+        guard settings.isEnabled, settings.magicMouse.isEnabled else { return }
+        switch gesture {
+        case .threeFingerTap:
+            guard settings.magicMouse.threeFingerTap else { return }
+            ButtonActionPerformer.postMiddleClick()
+        case .swipeUp:
+            guard settings.magicMouse.swipeUpAction != .none else { return }
+            ButtonActionPerformer.perform(settings.magicMouse.swipeUpAction)
+        case .swipeLeft:
+            guard settings.magicMouse.swipeLeftAction != .none else { return }
+            ButtonActionPerformer.perform(settings.magicMouse.swipeLeftAction)
+        case .swipeRight:
+            guard settings.magicMouse.swipeRightAction != .none else { return }
+            ButtonActionPerformer.perform(settings.magicMouse.swipeRightAction)
+        case .swipeDown:
+            return
+        }
+        showGestureFeedback(l10n.magicMouseGestureName(gesture))
+    }
+
+    private func showGestureFeedback(_ label: String) {
+        pendingGestureBadgeClear?.cancel()
+        lastMagicMouseGestureLabel = label
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.lastMagicMouseGestureLabel = nil
+            }
+        }
+        pendingGestureBadgeClear = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
+    private func syncMagicMouseMonitor(forceRestart: Bool = false) {
+        magicMouseTouchDeviceCount = MagicMouseTouchMonitor.connectedMagicMouseCount
+        if settings.isEnabled && settings.magicMouse.needsTouchMonitor {
+            _ = magicMouseMonitor.start(swipesEnabled: settings.magicMouse.hasSwipeAction, forceRestart: forceRestart)
+        } else {
+            magicMouseMonitor.stop()
+            liveMagicMouseFingers = 0
+        }
+    }
+
+    /// Attaches live diagnostic callbacks while the Diagnostics window is open.
+    func setDiagnosticsHooks(
+        onScroll: ((Double, Double) -> Void)?,
+        onTouchSamples: (([TouchSample]) -> Void)?
+    ) {
+        eventTap.onScrollDiagnostic = onScroll
+        magicMouseMonitor.onTouchSamples = onTouchSamples
+        magicMouseTouchDeviceCount = MagicMouseTouchMonitor.connectedMagicMouseCount
+        if onTouchSamples != nil && magicMouseTouchDeviceCount > 0 {
+            _ = magicMouseMonitor.start(swipesEnabled: settings.magicMouse.hasSwipeAction)
+        }
+    }
+
+    /// Detaches diagnostic callbacks and restores normal touch-monitor power state.
+    func clearDiagnosticsHooks() {
+        eventTap.onScrollDiagnostic = nil
+        magicMouseMonitor.onTouchSamples = nil
+        syncMagicMouseMonitor()
     }
 
     private func syncHotkeyMonitor() {
@@ -443,7 +579,9 @@ final class MouseSenseViewModel: ObservableObject {
 
     private func syncEventTap() {
         tapPermissionWarning = nil
-        let ok = eventTap.configure(MouseEventTap.Configuration(settings: settings))
+        let ok = eventTap.configure(
+            MouseEventTap.Configuration(settings: settings, activeAppBundleID: frontmostApp?.bundleID)
+        )
         isAccessibilityTrusted = MouseEventTap.isAccessibilityTrusted(prompt: false)
         if !eventTap.isPrecisionActive && isPrecisionActive {
             handlePrecisionChanged(false)

@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var viewModel: MouseSenseViewModel!
+    private var diagnosticsController: DiagnosticsWindowController!
     private var eventMonitor: Any?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -36,7 +37,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        let hostingController = NSHostingController(rootView: PopoverView(viewModel: viewModel))
+        diagnosticsController = DiagnosticsWindowController(appViewModel: viewModel)
+        let hostingController = NSHostingController(
+            rootView: PopoverView(
+                viewModel: viewModel,
+                onOpenDiagnostics: { [weak self] in
+                    self?.openDiagnostics()
+                }
+            )
+        )
         hostingController.sizingOptions = .preferredContentSize
         popover.contentViewController = hostingController
 
@@ -59,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         stopOutsideClickMonitor()
+        diagnosticsController?.close()
         viewModel.handleQuit()
     }
 
@@ -128,6 +138,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openItem.target = self
         menu.addItem(openItem)
 
+        let diagItem = NSMenuItem(title: t.menuDiagnostics, action: #selector(menuOpenDiagnostics), keyEquivalent: "")
+        diagItem.target = self
+        menu.addItem(diagItem)
+
         let resetItem = NSMenuItem(title: t.resetDefaults, action: #selector(menuResetDefaults), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
@@ -161,6 +175,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuOpenPanel() {
         togglePopover()
+    }
+
+    @objc private func menuOpenDiagnostics() {
+        openDiagnostics()
+    }
+
+    private func openDiagnostics() {
+        closePopover()
+        diagnosticsController.show()
     }
 
     @objc private func menuResetDefaults() {

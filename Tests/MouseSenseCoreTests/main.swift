@@ -549,6 +549,258 @@ func testV12FeaturesModelsAndMath() {
     print("✅ testV12FeaturesModelsAndMath")
 }
 
+func testMosScrollFeatures() {
+    // 1. Legacy v1.2 JSON migration: smoothness 0.6 -> duration ~0.35
+    let legacyJson = #"{"isEnabled":true,"smoothScrolling":true,"smoothness":0.6}"#
+    let legacyDecoded = try? JSONDecoder().decode(ScrollSettings.self, from: Data(legacyJson.utf8))
+    expect(legacyDecoded != nil, "Legacy v1.2 ScrollSettings JSON must decode cleanly")
+    expect(legacyDecoded?.horizontalModifier == .shift, "Default horizontal modifier should be .shift")
+    expect(legacyDecoded?.dashModifier == ScrollModifierKey.none, "Default dash modifier should be .none")
+    expect(legacyDecoded?.blockSmoothModifier == ScrollModifierKey.none, "Default blockSmooth modifier should be .none")
+    expect(abs((legacyDecoded?.duration ?? 0) - 0.35) < 0.01, "Legacy smoothness 0.6 should migrate to duration ~0.35s")
+
+    // 2. Round trip & clamping of Mos scroll settings + app exceptions
+    let scroll = ScrollSettings(
+        isEnabled: true,
+        reverseDirection: true,
+        speedMultiplier: 1.5,
+        smoothScrolling: true,
+        stepSize: 120.0, // clamps to 80.0
+        duration: 0.05,  // clamps to 0.12
+        wheelAcceleration: true,
+        accelerationStrength: 1.2,
+        horizontalModifier: .option,
+        dashModifier: .control,
+        dashMultiplier: 9.0, // clamps to 6.0
+        blockSmoothModifier: .command,
+        appExceptions: [
+            ScrollAppException(bundleID: "com.figma.Desktop", appName: "Figma", mode: .bypassAll),
+            ScrollAppException(bundleID: "com.microsoft.VSCode", appName: "VS Code", mode: .disableSmooth)
+        ]
+    )
+    expect(scroll.stepSize == 80.0, "stepSize should clamp to upper bound 80")
+    expect(scroll.duration == 0.12, "duration should clamp to lower bound 0.12")
+    expect(scroll.dashMultiplier == 6.0, "dashMultiplier should clamp to upper bound 6.0")
+    expect(scroll.exception(forBundleID: "com.figma.Desktop")?.mode == .bypassAll, "Lookup should return matching app exception")
+    expect(scroll.exception(forBundleID: "com.apple.Safari") == nil, "Unlisted app returns nil exception")
+
+    var wrapper = MouseSettings()
+    wrapper.scroll = scroll
+    let encoded = try! JSONEncoder().encode(wrapper)
+    let decoded = try! JSONDecoder().decode(MouseSettings.self, from: encoded)
+    expect(decoded.scroll == scroll, "ScrollSettings with Mos features should round-trip cleanly")
+
+    // 3. needsInterception includes horizontal / dash modifier keys
+    let horizOnly = ScrollSettings(isEnabled: true, horizontalModifier: .shift)
+    expect(horizOnly.needsInterception == true, "Horizontal modifier alone requires scroll interception")
+    let noopScroll = ScrollSettings(isEnabled: true, horizontalModifier: .none, dashModifier: .none)
+    expect(noopScroll.needsInterception == false, "Disabled modifiers with 1.0x speed need no interception")
+
+    // 4. Frame-rate-independent smoothing convergence parity between 60Hz and 120Hz
+    func simulateRemaining(fps: Double, seconds: Double, duration: Double) -> Double {
+        var rem = 100.0
+        let dt = 1.0 / fps
+        let steps = Int((seconds * fps).rounded())
+        for _ in 0..<steps {
+            rem = ScrollMath.smoothStep(remaining: rem, dt: dt, duration: duration).remaining
+        }
+        return rem
+    }
+    let rem60 = simulateRemaining(fps: 60.0, seconds: 0.15, duration: 0.30)
+    let rem120 = simulateRemaining(fps: 120.0, seconds: 0.15, duration: 0.30)
+    expect(abs(rem60 - rem120) < 0.5, "60Hz and 120Hz should decay identically over 0.15s (\(rem60) vs \(rem120))")
+    expect(ScrollMath.smoothStep(remaining: 0.3, dt: 1.0 / 120.0, duration: 0.30) == (0.3, 0), "Sub-0.4px remainder should flush")
+
+    // 5. ScrollMath.resolveScroll tests
+    let normal = ScrollMath.resolveScroll(
+        lineX: 0, lineY: -3, reverse: false, speedMultiplier: 2.0,
+        wheelAccelFactor: 1.0, dashActive: false, dashMultiplier: 3.0, horizontalActive: false
+    )
+    expect(normal == ResolvedScrollDelta(dx: 0, dy: -6, convertedHorizontal: false), "Normal vertical scroll scaling")
+
+    let reversed = ScrollMath.resolveScroll(
+        lineX: 0, lineY: -3, reverse: true, speedMultiplier: 1.5,
+        wheelAccelFactor: 1.0, dashActive: false, dashMultiplier: 3.0, horizontalActive: false
+    )
+    expect(reversed == ResolvedScrollDelta(dx: 0, dy: 4.5, convertedHorizontal: false), "Reversed vertical scroll")
+
+    let horizFromY = ScrollMath.resolveScroll(
+        lineX: 0, lineY: -2, reverse: false, speedMultiplier: 1.0,
+        wheelAccelFactor: 1.0, dashActive: true, dashMultiplier: 3.0, horizontalActive: true
+    )
+    expect(horizFromY == ResolvedScrollDelta(dx: -6, dy: 0, convertedHorizontal: true), "Horizontal toggle + dash from vertical delta")
+
+    let horizPreSwapped = ScrollMath.resolveScroll(
+        lineX: -2, lineY: 0, reverse: true, speedMultiplier: 1.0,
+        wheelAccelFactor: 1.0, dashActive: false, dashMultiplier: 3.0, horizontalActive: true
+    )
+    expect(horizPreSwapped == ResolvedScrollDelta(dx: 2, dy: 0, convertedHorizontal: true), "Horizontal toggle with pre-swapped macOS X delta")
+    print("✅ testMosScrollFeatures")
+}
+
+func testMagicMouseGesturesAndSettings() {
+    // 1. Legacy JSON without magicMouse decodes cleanly with disabled defaults
+    let legacyJson = #"{"sensitivity":2.0}"#
+    let legacy = try? JSONDecoder().decode(MouseSettings.self, from: Data(legacyJson.utf8))
+    expect(legacy != nil, "Legacy MouseSettings JSON must decode cleanly")
+    expect(legacy?.magicMouse.isEnabled == false, "magicMouse defaults off")
+    expect(legacy?.magicMouse.threeFingerTap == true, "threeFingerTap defaults true")
+    expect(legacy?.magicMouse.threeFingerClick == true, "threeFingerClick defaults true")
+    expect(legacy?.magicMouse.swipeUpAction == MouseButtonAction.none, "swipeUpAction defaults .none")
+    expect(legacy?.magicMouse.needsTouchMonitor == false, "Disabled magicMouse needs no touch monitor")
+    expect(legacy?.magicMouse.needsEventTap == false, "Disabled magicMouse needs no event tap")
+
+    // 2. Round-trip and computed flags
+    var settings = MouseSettings()
+    settings.magicMouse = MagicMouseSettings(
+        isEnabled: true,
+        threeFingerTap: false,
+        threeFingerClick: true,
+        swipeUpAction: .missionControl,
+        swipeLeftAction: .spaceRight,
+        swipeRightAction: .spaceLeft
+    )
+    expect(settings.magicMouse.hasSwipeAction == true, "hasSwipeAction should be true")
+    expect(settings.magicMouse.needsTouchMonitor == true, "needsTouchMonitor should be true")
+    expect(settings.magicMouse.needsEventTap == true, "threeFingerClick needsEventTap")
+    expect(settings.needsEventTap == true, "MouseSettings.needsEventTap reflects magicMouse")
+
+    let data = try! JSONEncoder().encode(settings)
+    let roundTrip = try! JSONDecoder().decode(MouseSettings.self, from: data)
+    expect(roundTrip.magicMouse == settings.magicMouse, "MagicMouseSettings round trip")
+
+    let tapOnly = MagicMouseSettings(isEnabled: true, threeFingerTap: true, threeFingerClick: false)
+    expect(tapOnly.needsTouchMonitor == true, "Tap-only needs touch monitor")
+    expect(tapOnly.needsEventTap == false, "Tap-only does not need event tap")
+
+    // 3. MagicMouseGestureRecognizer tests
+    let threeFingers = [
+        TouchSample(x: 0.3, y: 0.5),
+        TouchSample(x: 0.5, y: 0.5),
+        TouchSample(x: 0.7, y: 0.5)
+    ]
+    let twoFingers = [TouchSample(x: 0.3, y: 0.5), TouchSample(x: 0.7, y: 0.5)]
+    let fourFingers = threeFingers + [TouchSample(x: 0.5, y: 0.7)]
+
+    // 3a. Valid 3-finger tap
+    var rec = MagicMouseGestureRecognizer()
+    expect(rec.process(touches: threeFingers, timestamp: 1.0, swipesEnabled: false) == nil, "Touch down emits nil")
+    expect(rec.process(touches: threeFingers, timestamp: 1.12, swipesEnabled: false) == nil, "Hold within duration emits nil")
+    expect(rec.process(touches: [], timestamp: 1.15, swipesEnabled: false) == .threeFingerTap, "Quick 3-finger lift emits tap")
+
+    // 3b. Reject 2-finger and 4-finger taps
+    expect(rec.process(touches: twoFingers, timestamp: 2.0, swipesEnabled: false) == nil, "2-finger down")
+    expect(rec.process(touches: [], timestamp: 2.1, swipesEnabled: false) == nil, "2-finger lift should not emit 3-finger tap")
+    expect(rec.process(touches: threeFingers, timestamp: 3.0, swipesEnabled: false) == nil, "3-finger down")
+    expect(rec.process(touches: fourFingers, timestamp: 3.05, swipesEnabled: false) == nil, "Escalated to 4 fingers")
+    expect(rec.process(touches: [], timestamp: 3.1, swipesEnabled: false) == nil, "4-finger peak should not emit 3-finger tap")
+
+    // 3c. Reject long hold (> 0.45s)
+    expect(rec.process(touches: threeFingers, timestamp: 4.0, swipesEnabled: false) == nil, "Hold start")
+    expect(rec.process(touches: [], timestamp: 4.55, swipesEnabled: false) == nil, "Long hold should not emit tap")
+
+    // 3d. Reject excessive drift (> 0.11)
+    let drifted = [
+        TouchSample(x: 0.45, y: 0.5),
+        TouchSample(x: 0.65, y: 0.5),
+        TouchSample(x: 0.85, y: 0.5)
+    ]
+    expect(rec.process(touches: threeFingers, timestamp: 5.0, swipesEnabled: false) == nil, "Drift start")
+    expect(rec.process(touches: drifted, timestamp: 5.08, swipesEnabled: false) == nil, "Drifted frame")
+    expect(rec.process(touches: [], timestamp: 5.15, swipesEnabled: false) == nil, "Excessive drift should not emit tap")
+
+    // 3e. Physical click suppresses tap
+    expect(rec.process(touches: threeFingers, timestamp: 6.0, swipesEnabled: true) == nil, "Physical click session start")
+    rec.markPhysicalClick()
+    expect(rec.process(touches: [], timestamp: 6.1, swipesEnabled: true) == nil, "Physical click must suppress tap")
+
+    // 3f. 3-finger swipes (up / left / right) fire once and suppress tap
+    let swipedUp = [
+        TouchSample(x: 0.3, y: 0.72),
+        TouchSample(x: 0.5, y: 0.72),
+        TouchSample(x: 0.7, y: 0.72)
+    ]
+    expect(rec.process(touches: threeFingers, timestamp: 7.0, swipesEnabled: true) == nil, "Swipe up start")
+    expect(rec.process(touches: swipedUp, timestamp: 7.08, swipesEnabled: true) == .swipeUp, "Swipe up fires once")
+    expect(rec.process(touches: swipedUp, timestamp: 7.12, swipesEnabled: true) == nil, "Swipe does not re-fire")
+    expect(rec.process(touches: [], timestamp: 7.18, swipesEnabled: true) == nil, "Swipe suppresses tap on lift")
+
+    let swipedLeft = [
+        TouchSample(x: 0.10, y: 0.5),
+        TouchSample(x: 0.30, y: 0.5),
+        TouchSample(x: 0.50, y: 0.5)
+    ]
+    expect(rec.process(touches: threeFingers, timestamp: 8.0, swipesEnabled: true) == nil, "Swipe left start")
+    expect(rec.process(touches: swipedLeft, timestamp: 8.08, swipesEnabled: true) == .swipeLeft, "Swipe left fires")
+    expect(rec.process(touches: [], timestamp: 8.15, swipesEnabled: true) == nil, "Swipe left lift")
+
+    let swipedRight = [
+        TouchSample(x: 0.50, y: 0.5),
+        TouchSample(x: 0.70, y: 0.5),
+        TouchSample(x: 0.90, y: 0.5)
+    ]
+    expect(rec.process(touches: threeFingers, timestamp: 9.0, swipesEnabled: true) == nil, "Swipe right start")
+    expect(rec.process(touches: swipedRight, timestamp: 9.08, swipesEnabled: true) == .swipeRight, "Swipe right fires")
+    expect(rec.process(touches: [], timestamp: 9.15, swipesEnabled: true) == nil, "Swipe right lift")
+
+    print("✅ testMagicMouseGesturesAndSettings")
+}
+
+func testDiagnosticsTrackers() {
+    // 1. PollingRateTracker: 125Hz (8ms step)
+    var tracker = PollingRateTracker()
+    var t = 100.0
+    for _ in 0..<25 {
+        tracker.recordMove(timestamp: t, deltaX: 4, deltaY: 3) // 5px per move
+        t += 0.008
+    }
+    let snap125 = tracker.sample(now: t)
+    expect(abs(snap125.currentHz - 125) <= 2, "125Hz polling rate should read ~125 (got \(snap125.currentHz))")
+    expect(snap125.peakHz == snap125.currentHz, "Peak should match initial 125Hz")
+    expect(abs(snap125.intervalMs - 8.0) < 0.2, "Interval should be ~8.0ms")
+    expect(snap125.speedPxPerSec > 500, "Speed should be positive px/s")
+    expect(snap125.history.count == PollingRateTracker.historyCapacity, "History stays fixed capacity")
+
+    // 2. PollingRateTracker: 1000Hz burst updates peakHz, idle decays to 0Hz
+    t += 0.30 // gap > 0.25 resets active burst cleanly
+    for _ in 0..<40 {
+        tracker.recordMove(timestamp: t, deltaX: 1, deltaY: 0)
+        t += 0.001
+    }
+    let snap1000 = tracker.sample(now: t)
+    expect(abs(snap1000.currentHz - 1000) <= 10, "1000Hz polling rate should read ~1000 (got \(snap1000.currentHz))")
+    expect(snap1000.peakHz >= 990, "Peak Hz should retain 1000Hz")
+
+    let snapIdle = tracker.sample(now: t + 0.50)
+    expect(snapIdle.currentHz == 0, "Idle > 0.35s should drop currentHz to 0")
+    expect(snapIdle.peakHz >= 990, "Peak Hz persists until reset")
+
+    tracker.reset()
+    let snapReset = tracker.sample(now: t + 0.60)
+    expect(snapReset.peakHz == 0 && snapReset.currentHz == 0, "Reset clears peak and current Hz")
+
+    // 3. ScrollWaveformBuffer: accumulation, ring shift, peakMagnitude, reset
+    var buffer = ScrollWaveformBuffer(capacity: 90)
+    expect(buffer.buckets.count == 90, "Initial capacity 90")
+    expect(buffer.peakMagnitude == 20.0, "Default peak floor is 20")
+
+    buffer.record(raw: -35.0, smooth: 0)
+    buffer.record(raw: 0, smooth: -12.5)
+    buffer.record(raw: 0, smooth: -7.5)
+    let buckets1 = buffer.advanceBucket()
+    expect(buckets1.count == 90, "Capacity remains 90 after advancing")
+    expect(buckets1.last == ScrollWaveBucket(raw: -35.0, smooth: -20.0), "Bucket accumulates raw & smooth")
+    expect(buffer.lastRaw == -35.0 && buffer.lastSmooth == -7.5, "Last non-zero deltas tracked")
+    expect(buffer.peakMagnitude == 35.0, "Peak tracks max amplitude")
+
+    let buckets2 = buffer.advanceBucket()
+    expect(buckets2.last == ScrollWaveBucket(raw: 0, smooth: 0), "Next bucket flushes pending to zero")
+
+    buffer.reset()
+    expect(buffer.peakMagnitude == 20.0 && buffer.lastRaw == 0 && buffer.lastSmooth == 0, "Reset clears waveform buffer")
+    print("✅ testDiagnosticsTrackers")
+}
+
 if CommandLine.arguments.contains("--verify-live-hid") {
     print("Running non-destructive live HID verification...")
     verifyLiveHID()
@@ -562,6 +814,9 @@ if CommandLine.arguments.contains("--verify-live-hid") {
     testSettingsStoreRoundTrip()
     testLaunchAgentLifecycle()
     testV12FeaturesModelsAndMath()
+    testMosScrollFeatures()
+    testMagicMouseGesturesAndSettings()
+    testDiagnosticsTrackers()
 }
 
 if failures > 0 {

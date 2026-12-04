@@ -11,21 +11,34 @@ public final class MouseEventTap {
         public var scroll: ScrollSettings
         public var buttons: ButtonSettings
         public var precision: PrecisionSettings
+        public var magicMouse: MagicMouseSettings
+        public var activeAppBundleID: String?
 
-        public init(masterEnabled: Bool, scroll: ScrollSettings, buttons: ButtonSettings, precision: PrecisionSettings) {
+        public init(
+            masterEnabled: Bool,
+            scroll: ScrollSettings,
+            buttons: ButtonSettings,
+            precision: PrecisionSettings,
+            magicMouse: MagicMouseSettings = MagicMouseSettings(),
+            activeAppBundleID: String? = nil
+        ) {
             self.masterEnabled = masterEnabled
             self.scroll = scroll
             self.buttons = buttons
             self.precision = precision
+            self.magicMouse = magicMouse
+            self.activeAppBundleID = activeAppBundleID
         }
 
         /// Builds a configuration from persisted settings.
-        public init(settings: MouseSettings) {
+        public init(settings: MouseSettings, activeAppBundleID: String? = nil) {
             self.init(
                 masterEnabled: settings.isEnabled,
                 scroll: settings.scroll,
                 buttons: settings.buttons,
-                precision: settings.precision
+                precision: settings.precision,
+                magicMouse: settings.magicMouse,
+                activeAppBundleID: activeAppBundleID
             )
         }
 
@@ -43,15 +56,43 @@ public final class MouseEventTap {
             if precision.isEnabled {
                 mask |= CGEventMask(1) << CGEventType.flagsChanged.rawValue
             }
+            if magicMouse.needsEventTap {
+                mask |= CGEventMask(1) << CGEventType.leftMouseDown.rawValue
+                mask |= CGEventMask(1) << CGEventType.leftMouseUp.rawValue
+                mask |= CGEventMask(1) << CGEventType.leftMouseDragged.rawValue
+                mask |= CGEventMask(1) << CGEventType.rightMouseDown.rawValue
+                mask |= CGEventMask(1) << CGEventType.rightMouseUp.rawValue
+                mask |= CGEventMask(1) << CGEventType.rightMouseDragged.rawValue
+            }
             return mask
         }
     }
 
-    /// Pixels emitted per wheel line when smooth scrolling converts notches into pixel deltas.
-    private static let pixelsPerLine: Double = 40
+    private enum PrimaryClickSource {
+        case left
+        case right
+    }
 
     /// Called on the main queue when precision mode toggles.
     public var onPrecisionChanged: ((Bool) -> Void)?
+    /// Provides the current Magic Mouse touch finger count synchronously on the tap thread.
+    public var activeMagicMouseFingerCountProvider: (() -> Int)?
+    /// Notifies MagicMouseTouchMonitor when a physical click occurs so tap/swipe is suppressed.
+    public var onMagicMousePhysicalClick: (() -> Void)?
+    /// Optional diagnostic callback invoked on main queue with `(rawDelta, smoothDelta)`.
+    public var onScrollDiagnostic: ((Double, Double) -> Void)? {
+        didSet {
+            if let handler = onScrollDiagnostic {
+                smoothScroller.setDiagnosticEmitHandler { emitted in
+                    DispatchQueue.main.async {
+                        handler(0, emitted)
+                    }
+                }
+            } else {
+                smoothScroller.setDiagnosticEmitHandler(nil)
+            }
+        }
+    }
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -65,6 +106,7 @@ public final class MouseEventTap {
     private let smoothScroller = SmoothScroller()
     private let accelerationTracker = WheelAccelerationTracker()
     private var swallowedButtons: Set<Int64> = []
+    private var remappedClickSource: PrimaryClickSource?
     public private(set) var isPrecisionActive = false
 
     public init() {}
@@ -89,12 +131,18 @@ public final class MouseEventTap {
     @discardableResult
     public func configure(_ newConfig: Configuration) -> Bool {
         config = newConfig
-        smoothScroller.smoothness = newConfig.scroll.smoothness
-        if !newConfig.scroll.smoothScrolling {
+        smoothScroller.updateDuration(newConfig.scroll.duration)
+        let activeException = newConfig.scroll.exception(forBundleID: newConfig.activeAppBundleID)
+        if !newConfig.scroll.smoothScrolling
+            || activeException?.mode == .bypassAll
+            || activeException?.mode == .disableSmooth {
             smoothScroller.stop()
         }
         if !newConfig.precision.isEnabled || !newConfig.masterEnabled {
             setPrecisionActive(false)
+        }
+        if !newConfig.magicMouse.needsEventTap || !newConfig.masterEnabled {
+            remappedClickSource = nil
         }
 
         let mask = newConfig.eventMask
@@ -115,6 +163,7 @@ public final class MouseEventTap {
     public func stop() {
         smoothScroller.stop()
         swallowedButtons.removeAll()
+        remappedClickSource = nil
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             runLoopSource = nil
@@ -170,6 +219,9 @@ public final class MouseEventTap {
             return handleScroll(event)
         case .otherMouseDown, .otherMouseUp:
             return handleButton(event, isDown: type == .otherMouseDown)
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+             .rightMouseDown, .rightMouseUp, .rightMouseDragged:
+            return handlePrimaryButton(event, type: type)
         case .flagsChanged:
             handleFlags(event.flags)
             return Unmanaged.passUnretained(event)
@@ -187,47 +239,104 @@ public final class MouseEventTap {
             return Unmanaged.passUnretained(event)
         }
 
+        let exception = cfg.exception(forBundleID: config.activeAppBundleID)
+        if exception?.mode == .bypassAll {
+            smoothScroller.stop()
+            return Unmanaged.passUnretained(event)
+        }
+
         let lineY = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
         let lineX = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
+        let reverse = cfg.reverseDirection && exception?.mode != .disableReverse
+        let horizontalHeld = Self.isModifierHeld(cfg.horizontalModifier, in: event.flags)
+        let dashHeld = Self.isModifierHeld(cfg.dashModifier, in: event.flags)
+        let blockSmoothHeld = Self.isModifierHeld(cfg.blockSmoothModifier, in: event.flags)
+        let useSmooth = cfg.smoothScrolling && exception?.mode != .disableSmooth && !blockSmoothHeld
+
+        if blockSmoothHeld {
+            smoothScroller.stop()
+        }
+
         let dominant = lineY != 0 ? lineY : lineX
         let accel = cfg.wheelAcceleration
             ? accelerationTracker.factor(delta: dominant, strength: cfg.accelerationStrength)
             : 1.0
-        let multiplier = cfg.speedMultiplier * accel
 
-        if cfg.smoothScrolling {
-            let dy = ScrollMath.transform(delta: lineY, reverse: cfg.reverseDirection, multiplier: 1.0) * multiplier
-            let dx = lineX * multiplier
-            smoothScroller.add(dx: dx * Self.pixelsPerLine, dy: dy * Self.pixelsPerLine)
+        let resolved = ScrollMath.resolveScroll(
+            lineX: lineX,
+            lineY: lineY,
+            reverse: reverse,
+            speedMultiplier: cfg.speedMultiplier,
+            wheelAccelFactor: accel,
+            dashActive: dashHeld,
+            dashMultiplier: cfg.dashMultiplier,
+            horizontalActive: horizontalHeld
+        )
+
+        var consumedFlags: CGEventFlags = []
+        if horizontalHeld {
+            consumedFlags.insert(Self.cgFlag(for: cfg.horizontalModifier))
+        }
+        if dashHeld {
+            consumedFlags.insert(Self.cgFlag(for: cfg.dashModifier))
+        }
+
+        if useSmooth {
+            let rawDelta = resolved.dy != 0 ? resolved.dy * cfg.stepSize : resolved.dx * cfg.stepSize
+            if let diag = onScrollDiagnostic {
+                DispatchQueue.main.async {
+                    diag(rawDelta, 0)
+                }
+            }
+            smoothScroller.add(
+                dx: resolved.dx * cfg.stepSize,
+                dy: resolved.dy * cfg.stepSize,
+                clearFlags: consumedFlags
+            )
             return nil
         }
 
-        rewriteVerticalDeltas(event, reverse: cfg.reverseDirection, multiplier: multiplier)
+        rewriteScrollDeltas(event, resolved: resolved, clearFlags: consumedFlags)
         return Unmanaged.passUnretained(event)
     }
 
-    /// Scales/reverses the vertical delta fields of a discrete scroll event in place.
-    private func rewriteVerticalDeltas(_ event: CGEvent, reverse: Bool, multiplier: Double) {
-        let sign = reverse ? -1.0 : 1.0
-        let fixedDelta = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) * sign * multiplier
-        let pointDelta = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1) * sign * multiplier
-        let rawDelta = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1)) * sign * multiplier
+    /// Rewrites vertical and horizontal scroll delta fields on a discrete scroll event in place.
+    private func rewriteScrollDeltas(_ event: CGEvent, resolved: ResolvedScrollDelta, clearFlags: CGEventFlags) {
+        let origLineY = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let origPointY = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+        let origLineX = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
+        let origPointX = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2)
 
-        let roundedRaw: Int64
-        if rawDelta == 0 {
-            roundedRaw = 0
-        } else if abs(rawDelta) < 1.0 {
-            roundedRaw = rawDelta > 0 ? 1 : -1
-        } else {
-            roundedRaw = Int64(rawDelta.rounded())
+        let ratioY = abs(origLineY) > 1e-6 ? (origPointY / origLineY) : 10.0
+        let ratioX = abs(origLineX) > 1e-6 ? (origPointX / origLineX) : ratioY
+
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: Self.roundedLineDelta(resolved.dy))
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: resolved.dy)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: resolved.dy * ratioY)
+
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: Self.roundedLineDelta(resolved.dx))
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: resolved.dx)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: resolved.dx * ratioX)
+
+        if !clearFlags.isEmpty {
+            event.flags.subtract(clearFlags)
         }
+    }
 
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: roundedRaw)
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: fixedDelta)
-        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: pointDelta)
+    private static func roundedLineDelta(_ delta: Double) -> Int64 {
+        if delta == 0 {
+            return 0
+        }
+        if abs(delta) < 1.0 {
+            return delta > 0 ? 1 : -1
+        }
+        return Int64(delta.rounded())
     }
 
     private func handleButton(_ event: CGEvent, isDown: Bool) -> Unmanaged<CGEvent>? {
+        if event.getIntegerValueField(.eventSourceUserData) == mouseSenseSyntheticEventMarker {
+            return Unmanaged.passUnretained(event)
+        }
         let button = event.getIntegerValueField(.mouseEventButtonNumber)
         if isDown {
             let action = config.buttons.action(forButtonNumber: button)
@@ -241,6 +350,45 @@ public final class MouseEventTap {
             return nil
         }
         return Unmanaged.passUnretained(event)
+    }
+
+    private func handlePrimaryButton(_ event: CGEvent, type: CGEventType) -> Unmanaged<CGEvent>? {
+        if event.getIntegerValueField(.eventSourceUserData) == mouseSenseSyntheticEventMarker {
+            return Unmanaged.passUnretained(event)
+        }
+        let source: PrimaryClickSource = (type == .leftMouseDown || type == .leftMouseUp || type == .leftMouseDragged)
+            ? .left
+            : .right
+
+        switch type {
+        case .leftMouseDown, .rightMouseDown:
+            guard config.magicMouse.needsEventTap,
+                  (activeMagicMouseFingerCountProvider?() ?? 0) >= 3 else {
+                return Unmanaged.passUnretained(event)
+            }
+            onMagicMousePhysicalClick?()
+            remappedClickSource = source
+            ButtonActionPerformer.postMiddleButton(type: .otherMouseDown, location: event.location)
+            return nil
+
+        case .leftMouseDragged, .rightMouseDragged:
+            guard remappedClickSource == source else {
+                return Unmanaged.passUnretained(event)
+            }
+            ButtonActionPerformer.postMiddleButton(type: .otherMouseDragged, location: event.location)
+            return nil
+
+        case .leftMouseUp, .rightMouseUp:
+            guard remappedClickSource == source else {
+                return Unmanaged.passUnretained(event)
+            }
+            remappedClickSource = nil
+            ButtonActionPerformer.postMiddleButton(type: .otherMouseUp, location: event.location)
+            return nil
+
+        default:
+            return Unmanaged.passUnretained(event)
+        }
     }
 
     private func handleFlags(_ flags: CGEventFlags) {
@@ -263,6 +411,22 @@ public final class MouseEventTap {
         case .option: return .maskAlternate
         case .control: return .maskControl
         case .shift: return .maskShift
+        case .command: return .maskCommand
+        case .fn: return .maskSecondaryFn
+        }
+    }
+
+    private static func isModifierHeld(_ key: ScrollModifierKey, in flags: CGEventFlags) -> Bool {
+        let mask = cgFlag(for: key)
+        return !mask.isEmpty && flags.contains(mask)
+    }
+
+    private static func cgFlag(for key: ScrollModifierKey) -> CGEventFlags {
+        switch key {
+        case .none: return []
+        case .shift: return .maskShift
+        case .option: return .maskAlternate
+        case .control: return .maskControl
         case .command: return .maskCommand
         case .fn: return .maskSecondaryFn
         }

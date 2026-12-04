@@ -27,6 +27,26 @@ CFTypeRef _Nullable mshid_service_get_registry_id(MSHIDServiceRef _Nonnull servi
 bool mshid_get_legacy_mouse_acceleration(double * _Nonnull outValue);
 bool mshid_set_legacy_mouse_acceleration(double value);
 
+typedef struct {
+    int32_t identifier;
+    int32_t state;
+    float x;
+    float y;
+} MSMTTouchPoint;
+
+typedef void (*MSMTFrameCallback)(
+    uint64_t deviceID,
+    const MSMTTouchPoint * _Nullable points,
+    int32_t count,
+    double timestamp,
+    void * _Nullable context
+);
+
+int32_t msmt_magic_mouse_device_count(void);
+int32_t msmt_start_magic_mouse_monitoring(MSMTFrameCallback _Nonnull callback, void * _Nullable context);
+void msmt_stop_magic_mouse_monitoring(void);
+bool mshid_send_dock_notification(CFStringRef _Nonnull notification);
+
 #ifdef __cplusplus
 }
 #endif

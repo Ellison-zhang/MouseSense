@@ -1,47 +1,115 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
 /// Marker written into `eventSourceUserData` of synthetic events so our own tap ignores them.
 public let mouseSenseSyntheticEventMarker: Int64 = 0x4D53_454E // "MSEN"
 
-/// Converts discrete wheel impulses into eased pixel scroll events at ~120 Hz.
-/// The timer only runs while there is distance left to glide, so it costs nothing when idle.
+/// Converts discrete wheel impulses into frame-rate-independent eased pixel scroll events
+/// on a dedicated `.userInteractive` queue synced to the display's maximum refresh rate.
 final class SmoothScroller {
-    private static let frameInterval: TimeInterval = 1.0 / 120.0
-
-    var smoothness: Double = 0.6
+    private let queue = DispatchQueue(label: "com.mousesense.smooth-scroller", qos: .userInteractive)
+    private var frameInterval: TimeInterval = 1.0 / 120.0
+    private var duration: Double = 0.30
     private var remainingX: Double = 0
     private var remainingY: Double = 0
     private var carryX: Double = 0
     private var carryY: Double = 0
+    private var activeClearFlags: CGEventFlags = []
+    private var lastTickTime: TimeInterval = 0
     private var timer: DispatchSourceTimer?
     private let source = CGEventSource(stateID: .hidSystemState)
+    private var screenObserver: NSObjectProtocol?
+    private var onEmit: ((Double) -> Void)?
+
+    init() {
+        refreshDisplayRateOnMain()
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.applyMainScreenRefreshRate()
+        }
+    }
 
     deinit {
-        stop()
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+        timer?.cancel()
+        timer = nil
+    }
+
+    func setDiagnosticEmitHandler(_ handler: ((Double) -> Void)?) {
+        queue.async { [weak self] in
+            self?.onEmit = handler
+        }
+    }
+
+    func updateDuration(_ duration: Double) {
+        let clamped = ScrollMath.clamp(duration, to: ScrollSettings.durationRange)
+        queue.async { [weak self] in
+            self?.duration = clamped
+        }
     }
 
     /// Queues a scroll impulse in pixels (positive Y = content moves down like a wheel-up notch).
-    func add(dx: Double, dy: Double) {
-        remainingX = ScrollMath.accumulate(remaining: remainingX, impulse: dx)
-        remainingY = ScrollMath.accumulate(remaining: remainingY, impulse: dy)
-        startTimerIfNeeded()
+    func add(dx: Double, dy: Double, clearFlags: CGEventFlags = []) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.remainingX = ScrollMath.accumulate(remaining: self.remainingX, impulse: dx)
+            self.remainingY = ScrollMath.accumulate(remaining: self.remainingY, impulse: dy)
+            self.activeClearFlags = clearFlags
+            self.startTimerIfNeeded()
+        }
     }
 
     /// Cancels any in-flight glide immediately.
     func stop() {
+        queue.async { [weak self] in
+            self?.resetState()
+        }
+    }
+
+    private func resetState() {
         timer?.cancel()
         timer = nil
         remainingX = 0
         remainingY = 0
         carryX = 0
         carryY = 0
+        activeClearFlags = []
+        lastTickTime = 0
+    }
+
+    private func refreshDisplayRateOnMain() {
+        if Thread.isMainThread {
+            applyMainScreenRefreshRate()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyMainScreenRefreshRate()
+            }
+        }
+    }
+
+    private func applyMainScreenRefreshRate() {
+        let maxHz = NSScreen.screens.map(\.maximumFramesPerSecond).max() ?? 60
+        let clampedHz = min(max(maxHz, 60), 240)
+        let interval = 1.0 / Double(clampedHz)
+        queue.async { [weak self] in
+            self?.frameInterval = interval
+            if self?.timer != nil {
+                self?.rescheduleTimer()
+            }
+        }
     }
 
     private func startTimerIfNeeded() {
         guard timer == nil else { return }
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now(), repeating: Self.frameInterval, leeway: .milliseconds(1))
+        lastTickTime = ProcessInfo.processInfo.systemUptime - frameInterval
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: frameInterval, leeway: .milliseconds(1))
         t.setEventHandler { [weak self] in
             self?.tick()
         }
@@ -49,22 +117,27 @@ final class SmoothScroller {
         t.resume()
     }
 
+    private func rescheduleTimer() {
+        timer?.schedule(deadline: .now() + frameInterval, repeating: frameInterval, leeway: .milliseconds(1))
+    }
+
     private func tick() {
-        let stepY = ScrollMath.smoothStep(remaining: remainingY, smoothness: smoothness)
-        let stepX = ScrollMath.smoothStep(remaining: remainingX, smoothness: smoothness)
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = lastTickTime > 0 ? (now - lastTickTime) : frameInterval
+        lastTickTime = now
+
+        let stepY = ScrollMath.smoothStep(remaining: remainingY, dt: dt, duration: duration)
+        let stepX = ScrollMath.smoothStep(remaining: remainingX, dt: dt, duration: duration)
         remainingY = stepY.remaining
         remainingX = stepX.remaining
 
         let emitY = takeWholePixels(stepY.emit, carry: &carryY)
         let emitX = takeWholePixels(stepX.emit, carry: &carryX)
         if emitX != 0 || emitY != 0 {
-            post(dx: emitX, dy: emitY)
+            post(dx: emitX, dy: emitY, clearFlags: activeClearFlags)
         }
         if remainingX == 0 && remainingY == 0 {
-            timer?.cancel()
-            timer = nil
-            carryX = 0
-            carryY = 0
+            resetState()
         }
     }
 
@@ -76,7 +149,7 @@ final class SmoothScroller {
         return Int32(clamping: Int64(whole))
     }
 
-    private func post(dx: Int32, dy: Int32) {
+    private func post(dx: Int32, dy: Int32, clearFlags: CGEventFlags) {
         guard let event = CGEvent(
             scrollWheelEvent2Source: source,
             units: .pixel,
@@ -85,8 +158,14 @@ final class SmoothScroller {
             wheel2: dx,
             wheel3: 0
         ) else { return }
+        if !clearFlags.isEmpty {
+            event.flags.subtract(clearFlags)
+        }
         event.setIntegerValueField(.eventSourceUserData, value: mouseSenseSyntheticEventMarker)
         event.post(tap: .cgSessionEventTap)
+        if let onEmit {
+            onEmit(Double(dy != 0 ? dy : dx))
+        }
     }
 }
 

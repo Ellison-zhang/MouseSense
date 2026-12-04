@@ -3,6 +3,7 @@ import SwiftUI
 
 struct PopoverView: View {
     @ObservedObject var viewModel: MouseSenseViewModel
+    var onOpenDiagnostics: () -> Void = {}
     @Environment(\.colorScheme) private var colorScheme
 
     private var t: L10n { viewModel.l10n }
@@ -302,11 +303,37 @@ struct PopoverView: View {
 
     // MARK: - Tab 2: Per-App & Scroll
 
+    private static let maxScrollTabHeight: CGFloat = 520
+
+    @ViewBuilder
     private var appsAndScrollTab: some View {
+        Group {
+            if viewModel.appsScrollContentHeight > Self.maxScrollTabHeight {
+                ScrollView(.vertical, showsIndicators: true) {
+                    appsAndScrollContent
+                }
+                .frame(height: Self.maxScrollTabHeight)
+            } else {
+                appsAndScrollContent
+            }
+        }
+        .onPreferenceChange(ScrollTabContentHeightKey.self) { height in
+            if abs(viewModel.appsScrollContentHeight - height) > 0.5 {
+                viewModel.appsScrollContentHeight = height
+            }
+        }
+    }
+
+    private var appsAndScrollContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             perAppCard
             scrollCard
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: ScrollTabContentHeightKey.self, value: proxy.size.height)
+            }
+        )
     }
 
     private var perAppCard: some View {
@@ -416,11 +443,18 @@ struct PopoverView: View {
                     .font(.system(size: 11))
                 if viewModel.settings.scroll.smoothScrolling {
                     labeledSlider(
-                        t.smoothnessLabel,
-                        value: $viewModel.settings.scroll.smoothness,
-                        range: ScrollSettings.smoothnessRange,
-                        step: 0.05,
-                        format: "%.2f"
+                        t.scrollStepSizeLabel,
+                        value: $viewModel.settings.scroll.stepSize,
+                        range: ScrollSettings.stepSizeRange,
+                        step: 1,
+                        format: "%.0f px"
+                    )
+                    labeledSlider(
+                        t.scrollDurationLabel,
+                        value: $viewModel.settings.scroll.duration,
+                        range: ScrollSettings.durationRange,
+                        step: 0.02,
+                        format: "%.2fs"
                     )
                 }
 
@@ -436,21 +470,283 @@ struct PopoverView: View {
                         format: "%.1f"
                     )
                 }
+
+                Divider()
+
+                Button {
+                    let next = !viewModel.showScrollHotkeys
+                    viewModel.showScrollHotkeys = next
+                    if next {
+                        viewModel.showScrollExceptions = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: viewModel.showScrollHotkeys ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 10)
+                        Text(t.scrollHotkeysSection)
+                            .font(.system(size: 11, weight: .medium))
+                        Spacer()
+                        Text(t.scrollHotkeysSummary(viewModel.settings.scroll))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if viewModel.showScrollHotkeys {
+                    VStack(alignment: .leading, spacing: 6) {
+                        scrollModifierPicker(t.scrollHorizontalKeyLabel, selection: $viewModel.settings.scroll.horizontalModifier)
+                        scrollModifierPicker(t.scrollDashKeyLabel, selection: $viewModel.settings.scroll.dashModifier)
+                        if viewModel.settings.scroll.dashModifier != .none {
+                            labeledSlider(
+                                t.scrollDashMultiplierLabel,
+                                value: $viewModel.settings.scroll.dashMultiplier,
+                                range: ScrollSettings.dashMultiplierRange,
+                                step: 0.5,
+                                format: "%.1f×"
+                            )
+                        }
+                        scrollModifierPicker(t.scrollBlockSmoothKeyLabel, selection: $viewModel.settings.scroll.blockSmoothModifier)
+                    }
+                    .padding(.leading, 16)
+                }
+
+                Divider()
+
+                Button {
+                    let next = !viewModel.showScrollExceptions
+                    viewModel.showScrollExceptions = next
+                    if next {
+                        viewModel.showScrollHotkeys = false
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: viewModel.showScrollExceptions ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 10)
+                        Text(t.scrollExceptionsSection)
+                            .font(.system(size: 11, weight: .medium))
+                        Spacer()
+                        if !viewModel.settings.scroll.appExceptions.isEmpty {
+                            Text("\(viewModel.settings.scroll.appExceptions.count)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if viewModel.showScrollExceptions {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(t.scrollExceptionsSubtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 6) {
+                            Text(viewModel.frontmostApp?.appName ?? t.noFrontApp)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(viewModel.frontmostApp == nil ? .secondary : .primary)
+                                .lineLimit(1)
+                            Spacer()
+                            let alreadyListed = viewModel.frontmostApp.map { app in
+                                viewModel.settings.scroll.appExceptions.contains { $0.bundleID == app.bundleID }
+                            } ?? false
+                            Button(t.addCurrentAppException) {
+                                viewModel.addScrollExceptionForCurrentApp()
+                            }
+                            .font(.system(size: 10))
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(viewModel.frontmostApp == nil || alreadyListed)
+                        }
+
+                        if viewModel.settings.scroll.appExceptions.isEmpty {
+                            Text(t.noScrollExceptions)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            ForEach(viewModel.settings.scroll.appExceptions) { item in
+                                HStack(spacing: 6) {
+                                    Text(item.appName)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Picker(
+                                        "",
+                                        selection: Binding(
+                                            get: { item.mode },
+                                            set: { viewModel.updateScrollExceptionMode(bundleID: item.bundleID, mode: $0) }
+                                        )
+                                    ) {
+                                        ForEach(ScrollExceptionMode.allCases) { mode in
+                                            Text(t.scrollExceptionModeName(mode)).tag(mode)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 98)
+                                    .controlSize(.small)
+                                    Button {
+                                        viewModel.removeScrollException(bundleID: item.bundleID)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.leading, 16)
+                }
             }
         }
         .modifier(CardBackground())
     }
 
+    private func scrollModifierPicker(_ title: String, selection: Binding<ScrollModifierKey>) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+            Spacer()
+            Picker("", selection: selection) {
+                ForEach(ScrollModifierKey.allCases) { key in
+                    Text(t.scrollModifierName(key)).tag(key)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 96)
+            .controlSize(.small)
+        }
+    }
+
     // MARK: - Tab: Buttons & Precision
 
+    private static let maxButtonsTabHeight: CGFloat = 520
+
+    @ViewBuilder
     private var buttonsTab: some View {
+        Group {
+            if viewModel.buttonsTabContentHeight > Self.maxButtonsTabHeight {
+                ScrollView(.vertical, showsIndicators: true) {
+                    buttonsTabContent
+                }
+                .frame(height: Self.maxButtonsTabHeight)
+            } else {
+                buttonsTabContent
+            }
+        }
+        .onPreferenceChange(ButtonsTabContentHeightKey.self) { height in
+            if abs(viewModel.buttonsTabContentHeight - height) > 0.5 {
+                viewModel.buttonsTabContentHeight = height
+            }
+        }
+    }
+
+    private var buttonsTabContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if viewModel.settings.buttons.isEnabled || viewModel.settings.precision.isEnabled {
+            if viewModel.settings.buttons.isEnabled
+                || viewModel.settings.precision.isEnabled
+                || viewModel.settings.magicMouse.isEnabled {
                 accessibilityBanner
             }
             buttonMappingCard
+            magicMouseCard
             precisionCard
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: ButtonsTabContentHeightKey.self, value: proxy.size.height)
+            }
+        )
+    }
+
+    private var magicMouseCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            cardToggleHeader(
+                title: t.magicMouseTitle,
+                subtitle: t.magicMouseSubtitle,
+                isOn: $viewModel.settings.magicMouse.isEnabled
+            )
+
+            if viewModel.settings.magicMouse.isEnabled {
+                Divider()
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(viewModel.magicMouseTouchDeviceCount > 0 ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(viewModel.magicMouseTouchDeviceCount > 0 ? t.magicMouseConnectedBadge : t.magicMouseNotDetected)
+                        .font(.system(size: 10))
+                        .foregroundStyle(viewModel.magicMouseTouchDeviceCount > 0 ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if let gestureLabel = viewModel.lastMagicMouseGestureLabel {
+                        Text(gestureLabel)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                            .foregroundStyle(Color.accentColor)
+                    } else if viewModel.magicMouseTouchDeviceCount > 0 {
+                        Text(t.magicMouseLiveFingers(viewModel.liveMagicMouseFingers))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(viewModel.liveMagicMouseFingers >= 3 ? Color.accentColor : Color.secondary)
+                    }
+                }
+
+                Toggle(t.magicMouseThreeFingerTap, isOn: $viewModel.settings.magicMouse.threeFingerTap)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+
+                Toggle(t.magicMouseThreeFingerClick, isOn: $viewModel.settings.magicMouse.threeFingerClick)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+
+                Divider()
+
+                Button {
+                    viewModel.showMagicMouseSwipes.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: viewModel.showMagicMouseSwipes ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 10)
+                        Text(t.magicMouseSwipesSection)
+                            .font(.system(size: 11, weight: .medium))
+                        Spacer()
+                        Text(t.magicMouseSwipesSummary(viewModel.settings.magicMouse))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if viewModel.showMagicMouseSwipes {
+                    VStack(alignment: .leading, spacing: 6) {
+                        actionPicker(t.magicMouseSwipeUp, selection: $viewModel.settings.magicMouse.swipeUpAction)
+                        actionPicker(t.magicMouseSwipeLeft, selection: $viewModel.settings.magicMouse.swipeLeftAction)
+                        actionPicker(t.magicMouseSwipeRight, selection: $viewModel.settings.magicMouse.swipeRightAction)
+                    }
+                    .padding(.leading, 16)
+                }
+            }
+        }
+        .modifier(CardBackground())
     }
 
     private var buttonMappingCard: some View {
@@ -704,6 +1000,12 @@ struct PopoverView: View {
                 }
 
                 HStack {
+                    Button(t.openDiagnostics) {
+                        onOpenDiagnostics()
+                    }
+                    .font(.system(size: 10))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     Spacer()
                     Button(t.resetBaselineButton) {
                         viewModel.recaptureBaseline()
@@ -817,6 +1119,16 @@ struct PopoverView: View {
 
                 Spacer()
 
+                Button {
+                    onOpenDiagnostics()
+                } label: {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(t.openDiagnostics)
+
                 Button(t.resetDefaults) {
                     viewModel.resetToDefaults()
                 }
@@ -832,6 +1144,22 @@ struct PopoverView: View {
                 .controlSize(.small)
             }
         }
+    }
+}
+
+/// Measures natural vertical height of `appsAndScrollContent` to cap popover height cleanly.
+private struct ScrollTabContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// Measures natural vertical height of `buttonsTabContent` to cap popover height cleanly.
+private struct ButtonsTabContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 

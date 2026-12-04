@@ -1,9 +1,10 @@
 import AppKit
 import ApplicationServices
+import CIOKitHID
 import Foundation
 
-/// Executes `MouseButtonAction`s by synthesizing standard macOS keyboard shortcuts.
-enum ButtonActionPerformer {
+/// Executes `MouseButtonAction`s and synthesizes middle-mouse events.
+public enum ButtonActionPerformer {
     private struct KeyStroke {
         let keyCode: CGKeyCode
         let flags: CGEventFlags
@@ -22,9 +23,45 @@ enum ButtonActionPerformer {
     private static let arrowFlags: CGEventFlags = [.maskControl, .maskSecondaryFn, .maskNumericPad]
 
     /// Performs the given action. `.none` is a no-op.
-    static func perform(_ action: MouseButtonAction) {
+    public static func perform(_ action: MouseButtonAction) {
+        switch action {
+        case .missionControl:
+            if mshid_send_dock_notification("com.apple.expose.awake" as CFString) { return }
+        case .appWindows:
+            if mshid_send_dock_notification("com.apple.expose.front.awake" as CFString) { return }
+        case .showDesktop:
+            if mshid_send_dock_notification("com.apple.showdesktop.awake" as CFString) { return }
+        default:
+            break
+        }
         guard let stroke = keyStroke(for: action) else { return }
         post(stroke)
+    }
+
+    /// Synthesizes a complete middle-mouse click at the current cursor position.
+    public static func postMiddleClick() {
+        let location = CGEvent(source: nil)?.location ?? .zero
+        postMiddleButton(type: .otherMouseDown, location: location, clickState: 1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
+            postMiddleButton(type: .otherMouseUp, location: location, clickState: 1)
+        }
+    }
+
+    /// Posts a middle-mouse event (down, dragged, or up) at the given Quartz screen coordinates.
+    public static func postMiddleButton(type: CGEventType, location: CGPoint, clickState: Int64 = 1) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let event = CGEvent(
+            mouseEventSource: source,
+            mouseType: type,
+            mouseCursorPosition: location,
+            mouseButton: .center
+        ) else { return }
+        event.setIntegerValueField(.mouseEventButtonNumber, value: ButtonSettings.middleButton)
+        if type == .otherMouseDown || type == .otherMouseUp {
+            event.setIntegerValueField(.mouseEventClickState, value: clickState)
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: mouseSenseSyntheticEventMarker)
+        event.post(tap: .cghidEventTap)
     }
 
     private static func keyStroke(for action: MouseButtonAction) -> KeyStroke? {
