@@ -36,7 +36,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: PopoverView(viewModel: viewModel))
+        let hostingController = NSHostingController(rootView: PopoverView(viewModel: viewModel))
+        hostingController.sizingOptions = .preferredContentSize
+        popover.contentViewController = hostingController
 
         viewModel.$settings
             .map(\.isEnabled)

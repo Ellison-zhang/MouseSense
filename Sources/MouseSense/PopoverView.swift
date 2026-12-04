@@ -3,6 +3,7 @@ import SwiftUI
 
 struct PopoverView: View {
     @ObservedObject var viewModel: MouseSenseViewModel
+    @Environment(\.colorScheme) private var colorScheme
 
     private var t: L10n { viewModel.l10n }
 
@@ -14,9 +15,10 @@ struct PopoverView: View {
             warningSection
             footerSection
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .frame(width: 356)
-        .background(.regularMaterial)
+        .frame(width: 368)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - Header
@@ -57,14 +59,56 @@ struct PopoverView: View {
     }
 
     private var tabPicker: some View {
-        Picker("", selection: $viewModel.selectedTab) {
-            Text(t.tabPointer).tag(PopoverTab.pointer)
-            Text(t.tabButtons).tag(PopoverTab.buttons)
-            Text(t.tabAppsAndScroll).tag(PopoverTab.appsAndScroll)
-            Text(t.tabSettings).tag(PopoverTab.settings)
+        HStack(spacing: 2) {
+            ForEach(PopoverTab.allCases) { tab in
+                let isSelected = viewModel.selectedTab == tab
+                Button {
+                    viewModel.selectedTab = tab
+                } label: {
+                    Text(tabTitle(tab))
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 4)
+                        .contentShape(Rectangle())
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isSelected ? selectedSegmentFill : Color.clear)
+                                .shadow(
+                                    color: isSelected && colorScheme == .light ? Color.black.opacity(0.10) : .clear,
+                                    radius: 1.5,
+                                    y: 0.5
+                                )
+                        )
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(segmentTrackFill)
+        )
+    }
+
+    private var segmentTrackFill: Color {
+        colorScheme == .dark ? Color.black.opacity(0.22) : Color.primary.opacity(0.07)
+    }
+
+    private var selectedSegmentFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.18) : Color(nsColor: .controlBackgroundColor)
+    }
+
+    private func tabTitle(_ tab: PopoverTab) -> String {
+        switch tab {
+        case .pointer: return t.tabPointer
+        case .buttons: return t.tabButtons
+        case .appsAndScroll: return t.tabAppsAndScroll
+        case .settings: return t.tabSettings
+        }
     }
 
     @ViewBuilder
@@ -93,6 +137,8 @@ struct PopoverView: View {
                     } label: {
                         Text(t.presetTitle(preset))
                             .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 5)
                             .background(
@@ -193,34 +239,26 @@ struct PopoverView: View {
                 Text(t.linearHint(effective))
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(t.curvedHint)
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
-        )
+        .modifier(CardBackground())
         .opacity(viewModel.settings.isEnabled ? 1.0 : 0.55)
     }
 
     private var accelerationCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $viewModel.settings.disableAcceleration) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(t.disableAccelTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(t.disableAccelSubtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(!viewModel.settings.isEnabled)
+            cardToggleHeader(
+                title: t.disableAccelTitle,
+                subtitle: t.disableAccelSubtitle,
+                isOn: $viewModel.settings.disableAcceleration,
+                disabled: !viewModel.settings.isEnabled
+            )
 
             if !viewModel.settings.disableAcceleration {
                 Divider()
@@ -258,11 +296,7 @@ struct PopoverView: View {
                 .foregroundStyle(.secondary)
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
-        )
+        .modifier(CardBackground())
         .opacity(viewModel.settings.isEnabled ? 1.0 : 0.55)
     }
 
@@ -282,6 +316,7 @@ struct PopoverView: View {
             Text(t.perAppSubtitle)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
@@ -300,6 +335,8 @@ struct PopoverView: View {
                     viewModel.saveProfileForCurrentApp()
                 }
                 .font(.system(size: 11))
+                .lineLimit(1)
+                .layoutPriority(1)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(viewModel.frontmostApp == nil)
@@ -339,26 +376,16 @@ struct PopoverView: View {
                 }
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
-        )
+        .modifier(CardBackground())
     }
 
     private var scrollCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $viewModel.settings.scroll.isEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(t.scrollTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(t.scrollSubtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            cardToggleHeader(
+                title: t.scrollTitle,
+                subtitle: t.scrollSubtitle,
+                isOn: $viewModel.settings.scroll.isEnabled
+            )
 
             if viewModel.settings.scroll.isEnabled {
                 Divider()
@@ -411,11 +438,7 @@ struct PopoverView: View {
                 }
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
-        )
+        .modifier(CardBackground())
     }
 
     // MARK: - Tab: Buttons & Precision
@@ -432,17 +455,11 @@ struct PopoverView: View {
 
     private var buttonMappingCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $viewModel.settings.buttons.isEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(t.buttonsTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(t.buttonsSubtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            cardToggleHeader(
+                title: t.buttonsTitle,
+                subtitle: t.buttonsSubtitle,
+                isOn: $viewModel.settings.buttons.isEnabled
+            )
 
             if viewModel.settings.buttons.isEnabled {
                 Divider()
@@ -456,17 +473,11 @@ struct PopoverView: View {
 
     private var precisionCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $viewModel.settings.precision.isEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(t.precisionTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(t.precisionSubtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            cardToggleHeader(
+                title: t.precisionTitle,
+                subtitle: t.precisionSubtitle,
+                isOn: $viewModel.settings.precision.isEnabled
+            )
 
             if viewModel.settings.precision.isEnabled {
                 Divider()
@@ -474,15 +485,38 @@ struct PopoverView: View {
                     Text(t.precisionModifierLabel)
                         .font(.system(size: 11, weight: .medium))
                     Spacer()
-                    Picker("", selection: $viewModel.settings.precision.modifier) {
+                    HStack(spacing: 2) {
                         ForEach(PrecisionModifier.allCases) { modifier in
-                            Text(modifier.symbol).tag(modifier)
+                            let isSelected = viewModel.settings.precision.modifier == modifier
+                            Button {
+                                viewModel.settings.precision.modifier = modifier
+                            } label: {
+                                Text(modifier.symbol)
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 3)
+                                    .contentShape(Rectangle())
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(isSelected ? selectedSegmentFill : Color.clear)
+                                            .shadow(
+                                                color: isSelected && colorScheme == .light ? Color.black.opacity(0.10) : .clear,
+                                                radius: 1,
+                                                y: 0.5
+                                            )
+                                    )
+                                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                    .padding(2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(segmentTrackFill)
+                    )
                     .frame(width: 190)
-                    .controlSize(.small)
                 }
                 labeledSlider(
                     t.precisionScaleLabel,
@@ -494,6 +528,30 @@ struct PopoverView: View {
             }
         }
         .modifier(CardBackground())
+    }
+
+    private func cardToggleHeader(
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        disabled: Bool = false
+    ) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(disabled)
+        }
     }
 
     private func actionPicker(_ title: String, selection: Binding<MouseButtonAction>) -> some View {
@@ -542,6 +600,7 @@ struct PopoverView: View {
                 Text(t.scrollNeedAccessibility)
                     .font(.system(size: 10))
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button(t.scrollGrantPermission) {
                     viewModel.requestAccessibilityPermission()
@@ -591,17 +650,14 @@ struct PopoverView: View {
                     Text(t.deviceProfileHint)
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Toggle(t.ignoreKeyboardsToggle, isOn: $viewModel.settings.ignoreCompositeKeyboards)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
-            )
+            .modifier(CardBackground())
 
             VStack(alignment: .leading, spacing: 8) {
                 Label(t.generalSectionTitle, systemImage: "slider.horizontal.3")
@@ -657,11 +713,7 @@ struct PopoverView: View {
                     .controlSize(.small)
                 }
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
-            )
+            .modifier(CardBackground())
         }
     }
 
@@ -787,6 +839,7 @@ struct PopoverView: View {
 private struct CardBackground: ViewModifier {
     func body(content: Content) -> some View {
         content
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
