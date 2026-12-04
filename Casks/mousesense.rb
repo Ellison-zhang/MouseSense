@@ -1,6 +1,6 @@
 cask "mousesense" do
-  version "1.2.0"
-  sha256 "c78cd75b850d136aa91c53c3a74f5750b701ab54051e3228d5b60380ff042668"
+  version "1.3.0"
+  sha256 "a873ef7ba4b753453e982c15bd534b6273d759566f50af592eb02d384c89bcab"
 
   url "https://github.com/Ellison-zhang/MouseSense/releases/download/v#{version}/MouseSense-v#{version}-universal.zip"
   name "MouseSense"

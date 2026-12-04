@@ -1113,7 +1113,7 @@ struct PopoverView: View {
         VStack(spacing: 8) {
             Divider()
             HStack {
-                Text("v1.2.0 · ⌥⌘M")
+                Text("v1.3.0 · ⌥⌘M")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.tertiary)
 

@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="MouseSense"
-APP_VERSION="1.2.0"
-APP_BUILD="3"
+APP_VERSION="1.3.0"
+APP_BUILD="4"
 BUILD_DIR="$ROOT_DIR/.build/direct"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
